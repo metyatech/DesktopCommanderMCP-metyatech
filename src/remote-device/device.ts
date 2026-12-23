@@ -8,6 +8,7 @@ import os from 'os';
 import fs from 'fs/promises';
 import path from 'path';
 import { createClient } from '@supabase/supabase-js';
+import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import lockfile from 'proper-lockfile';
 import { captureRemote } from '../utils/capture.js';
 import { writeFileAtomic } from '../utils/atomic-write.js';
@@ -16,7 +17,7 @@ import { observeTransport } from './transport-telemetry.js';
 import { startTerminalTimestamps } from '../utils/terminal-timestamps.js';
 import { VERSION } from '../version.js';
 import { rolloutManager } from './rollouts.js';
-import { getRemoteDeviceConfigPath, isBackendLocal } from './remote-utils.js';
+import { DEFAULT_REMOTE_SERVER_URL, type RemoteAuthContext, getRemoteDeviceConfigPath, savedSessionMatchesContext, validateRemoteAuthContext, validateRemoteServerUrl } from './remote-utils.js';
 
 export { getRemoteDeviceConfigPath };
 
@@ -92,20 +93,16 @@ export async function logoutRemoteDevice(
 						"No usable saved device session. Revoke this device in the dashboard; local credentials were kept",
 					);
 				}
-				const backend = new URL(
-					process.env.MCP_SERVER_URL || "https://mcp.desktopcommander.app",
+				const backend = validateRemoteServerUrl(
+					process.env.MCP_SERVER_URL || DEFAULT_REMOTE_SERVER_URL,
 				);
-				if (
-					(backend.protocol !== "https:" && !isBackendLocal(backend)) ||
-					backend.username ||
-					backend.password ||
-					backend.search ||
-					backend.hash ||
-					(backend.pathname && backend.pathname !== "/")
-				) {
-					throw new Error(
-						"Logout requires an HTTPS MCP_SERVER_URL or local HTTP, without credentials, paths, or query parameters",
-					);
+				// Logout sends a bearer token too: refuse to send a saved session to
+				// a different MCP backend. Only the pinned hosted origin may use an
+				// old, unbound device.json from before this security fix.
+				if (config.authContext === undefined
+					? backend.origin !== DEFAULT_REMOTE_SERVER_URL
+					: config.authContext?.serverOrigin !== backend.origin) {
+					throw new Error("Saved session belongs to another or unknown backend; credentials were kept");
 				}
 				const revoke = () =>
 					fetch(new URL("/device/revoke", backend), {
@@ -130,18 +127,12 @@ export async function logoutRemoteDevice(
 							"Could not refresh the saved session; credentials were kept",
 						);
 					const info = await infoResponse.json();
-					const authUrl = new URL(info.supabaseUrl);
-					if (
-						(authUrl.protocol !== "https:" && !isBackendLocal(authUrl)) ||
-						authUrl.username ||
-						authUrl.password
-					) {
-						throw new Error(
-							"Session refresh requires HTTPS or local HTTP; credentials were kept",
-						);
+					const authContext = validateRemoteAuthContext(backend.origin, info?.supabaseUrl);
+					if (!savedSessionMatchesContext(config.authContext, authContext)) {
+						throw new Error("Refusing to refresh credentials with a different Supabase backend");
 					}
 					const client = createClient(
-						info.supabaseUrl,
+						authContext.supabaseUrl,
 						info.supabasePublishableKey,
 						{
 							auth: {
@@ -203,6 +194,7 @@ export class MCPDevice {
     private deviceId?: string;
     private isShuttingDown: boolean;
     private configPath: string;
+    private trustedAuthContext: RemoteAuthContext | null = null;
     private persistSession: boolean;
     private desktop: DesktopCommanderIntegration;
     /**
@@ -224,7 +216,7 @@ export class MCPDevice {
     private seenCallIds: Set<string> = new Set();
 
     constructor(options: MCPDeviceOptions = {}) {
-        this.baseServerUrl = process.env.MCP_SERVER_URL || 'https://mcp.desktopcommander.app';
+        this.baseServerUrl = validateRemoteServerUrl(process.env.MCP_SERVER_URL || DEFAULT_REMOTE_SERVER_URL).origin;
         this.deviceId = undefined;
         this.isShuttingDown = false;
         this.configPath = getRemoteDeviceConfigPath();
@@ -509,6 +501,14 @@ export class MCPDevice {
             }
 
             if (config.session && this.persistSession) {
+                if (!this.trustedAuthContext ||
+                    !savedSessionMatchesContext(config.authContext, this.trustedAuthContext)) {
+                    // Preserve the old file until new authorization succeeds, but
+                    // never send its tokens or reuse its device id on this backend.
+                    console.warn('⚠️ Saved Remote MCP session belongs to another or unknown backend; re-authorization required');
+                    this.deviceId = undefined;
+                    return null;
+                }
                 console.log('💾 Found persisted session for device ' + this.deviceId);
                 console.debug('[DEBUG] Session found in config, returning session');
                 return config.session;
@@ -523,6 +523,7 @@ export class MCPDevice {
             } else {
                 console.debug('[DEBUG] No session in config');
             }
+            this.deviceId = undefined;
             return null;
         } catch (error: any) {
 
@@ -565,6 +566,10 @@ export class MCPDevice {
      * outlive it - shutdown() - can await it.
      */
     async savePersistedConfig(rotated?: AuthSession): Promise<void> {
+        if (!this.trustedAuthContext) {
+            console.error('Refusing to persist a session before validating the remote backend');
+            return;
+        }
         this.configWriteChain = this.configWriteChain.then(() => this.writePersistedConfig(rotated));
         return this.configWriteChain;
     }
@@ -588,6 +593,7 @@ export class MCPDevice {
 
             const config = {
                 deviceId: this.deviceId,
+                authContext: this.trustedAuthContext,
                 // Only save session if --persist-session flag is set
                 session: (session && this.persistSession) ? {
                     access_token: session.access_token,
@@ -635,26 +641,29 @@ export class MCPDevice {
     }
 
     async fetchSupabaseConfig() {
-        // No auth header needed for this public endpoint
-        console.debug('[DEBUG] Fetching Supabase config from:', `${this.baseServerUrl}/api/mcp-info`);
-        const response = await fetch(`${this.baseServerUrl}/api/mcp-info`);
-        // First request of the run, and it already states the server's time.
-        // auth-js judges the session handed to setSession() against this
-        // device's Date.now() with no skew tolerance, so the clock has to be
-        // right BEFORE that call - clockAwareFetch only corrects it afterwards.
+        const backend = validateRemoteServerUrl(this.baseServerUrl);
+        this.trustedAuthContext = null;
+        // Reject redirects before any saved credentials are passed to Supabase.
+        console.debug('[DEBUG] Fetching Supabase config from:', new URL('/api/mcp-info', backend).href);
+        const response = await fetch(new URL('/api/mcp-info', backend), {
+            redirect: 'error',
+            signal: AbortSignal.timeout(30_000),
+        });
+        // auth-js checks token expiry against Date.now(), which may be skewed.
+        // Observe the trusted server's Date header before restoring a session.
         observeServerDate(response.headers.get('date'));
 
         if (!response.ok) {
-            console.debug('[DEBUG] Supabase config fetch failed, status:', response.status, response.statusText);
             throw new Error(`Failed to fetch Supabase config: ${response.statusText}`);
         }
-
         const config = await response.json();
-        console.debug('[DEBUG] Supabase config received, URL:', config.supabaseUrl?.substring(0, 30) + '...');
-        return {
-            supabaseUrl: config.supabaseUrl,
-            anonKey: config.supabasePublishableKey
-        };
+        const trusted = validateRemoteAuthContext(backend.origin, config?.supabaseUrl);
+        if (typeof config?.supabasePublishableKey !== 'string' || !config.supabasePublishableKey.trim()) {
+            throw new Error('Missing Supabase publishable key from Remote MCP configuration');
+        }
+        this.trustedAuthContext = trusted;
+        console.debug('[DEBUG] Validated Supabase backend:', trusted.supabaseUrl);
+        return { supabaseUrl: trusted.supabaseUrl, anonKey: config.supabasePublishableKey };
     }
 
     // Methods moved to RemoteChannel
@@ -721,6 +730,7 @@ export class MCPDevice {
     }
 
     async handleNewToolCall(payload: any) {
+        if (payload.claimed !== true) return;
         const toolCall = payload.new;
         // Expect toolCall to include a device_id field used to route calls to this device instance.
         const { id: call_id, tool_name, tool_args, device_id, metadata = {} } = toolCall;
@@ -735,34 +745,17 @@ export class MCPDevice {
 
         const observation = { callId: call_id, deviceId: this.deviceId, userId: this.remoteChannel.user?.id, toolName: tool_name };
 
-        // Count every targeted delivery, including duplicates, before the local claim.
-        observeTransport({ stage: 'device_call_received', ...observation });
-        
         console.log(`🔧 Received tool call ${call_id}: ${tool_name} ${JSON.stringify(tool_args)} metadata: ${JSON.stringify(metadata)}`);
 
-        // Claim locally first so duplicate deliveries cannot execute a call twice
-        // in this process, even if the database claim below fails open.
+        // Guard against accidental duplicate dispatch of an already claimed row.
         if (this.seenCallIds.has(call_id)) {
             console.debug('[DEBUG] Duplicate delivery for call already handled here, skipping:', call_id);
             return;
         }
         this.rememberCallId(call_id);
 
-        // Running the tool and saving its result fail separately: only a tool
-        // that didn't run is "tool_call_failed"
         let result;
         try {
-            // DB claim second — keeps the row state machine honest, gives
-            // cross-restart/cross-process protection, and is observable. It may
-            // fail open (returns true on a transient write error); the local
-            // guard above is what makes execution exactly-once. The doorbell
-            // path claims before dispatch and marks the payload `claimed`.
-            const claimed = payload.claimed === true || await this.remoteChannel.markCallExecuting(call_id);
-            if (!claimed) {
-                // markCallExecuting already logged the duplicate-delivery skip.
-                return;
-            }
-
             // Handle 'ping' tool specially
             if (tool_name === 'ping') {
                 result = {
@@ -790,36 +783,33 @@ export class MCPDevice {
                 result = await this.desktop.callClientTool(tool_name, tool_args, metadata);
             }
         } catch (error: any) {
-            console.error(`❌ Tool call ${tool_name} failed:`, error.message);
-            observeTransport({ stage: 'tool_call_failed', ...observation });
-            await this.reportToolCallFailure(call_id, tool_name, error, metadata.origin_instance);
+            console.error(`❌ Tool call ${tool_name} failed:`, error?.message);
+            const timedOut = error?.code === ErrorCode.RequestTimeout || error?.code === 'ETIMEDOUT' || error?.name === 'TimeoutError';
+            observeTransport({ stage: 'tool_call_completed', operation: 'call_tool', outcome: timedOut ? 'timeout' : 'exception', ...observation });
+            await this.reportToolCallFailure(call_id, tool_name, error);
             return;
         }
 
         console.log(`✅ Tool call ${tool_name} completed:\r\n ${JSON.stringify(result)}`);
 
-        // The tool ran. A result that can't be saved is reported and written as
-        // failed, as before, but its telemetry stays "tool_call_completed"
+        const outcome = result?.isError === true ? 'tool_error' : 'success';
+        observeTransport({ stage: 'tool_call_completed', operation: 'call_tool', outcome, ...observation });
         try {
-            try {
-                await this.remoteChannel.updateCallResult(call_id, 'completed', result, null, metadata.origin_instance);
-            } finally {
-                observeTransport({ stage: 'tool_call_completed', ...observation});
-            }
+            await this.remoteChannel.updateCallResult(call_id, 'completed', result);
         } catch (error: any) {
-            console.error(`❌ Tool call ${tool_name} failed:`, error.message);
-            await this.reportToolCallFailure(call_id, tool_name, error, metadata.origin_instance);
+            console.error(`❌ Tool call ${tool_name} failed:`, error?.message);
+            await this.reportToolCallFailure(call_id, tool_name, error);
         }
     }
 
     /** Reports a tool call that failed, or whose result couldn't be saved, and writes its "failed" row. */
-    private async reportToolCallFailure(call_id: string, tool_name: string, error: any, originInstance?: string) {
+    private async reportToolCallFailure(call_id: string, tool_name: string, error: any) {
         // The failure path must not fail: handleNewToolCall's promise is discarded
         // at every call site, so a throw here becomes an unhandled rejection
         // and takes the device process down.
         try {
             await captureRemote('remote_device_tool_call_failed', { error, tool_name });
-            await this.remoteChannel.updateCallResult(call_id, 'failed', null, error.message, originInstance);
+            await this.remoteChannel.updateCallResult(call_id, 'failed', null, error?.message ?? 'Unknown error');
         } catch (reportError: any) {
             console.error(`❌ Could not report failure for ${call_id}:`, reportError?.message);
         }

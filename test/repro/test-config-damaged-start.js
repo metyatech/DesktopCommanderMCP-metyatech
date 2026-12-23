@@ -85,7 +85,7 @@ async function runRepro() {
   let failed = 0;
   let total = 0;
   for (const [kind, bytes] of Object.entries(DAMAGE)) {
-    fs.rmSync(configDir, { recursive: true, force: true });
+    fs.rmSync(configDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(configPath, bytes);
     for (let run = 1; run <= RUNS; run++) {
