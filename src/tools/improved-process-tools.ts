@@ -147,8 +147,8 @@ async function executeNodeCode(code: string, timeout_ms: number = 30000, session
  * maxWaitMs: ceiling for this call's wait. The tools always use MAX_PROCESS_WAIT_MS;
  * only in-process callers (tests) pass a smaller one. Not part of the tool schema.
  */
-export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCESS_WAIT_MS, offerLocalReview = true): Promise<ServerResult> {
-  return startProcessInternal(args, maxWaitMs, undefined, offerLocalReview);
+export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCESS_WAIT_MS, offerLocalReview = true, clientHasPanels?: boolean): Promise<ServerResult> {
+  return startProcessInternal(args, maxWaitMs, undefined, offerLocalReview, clientHasPanels);
 }
 
 /** Called only after the separate local review handler confirms human consent. */
@@ -172,7 +172,7 @@ export async function startRemoteReviewedProcess(args: unknown): Promise<ServerR
   return startProcessInternal(parsed.data, MAX_PROCESS_WAIT_MS, rules && new Set(rules));
 }
 
-async function startProcessInternal(args: unknown, maxWaitMs: number, reviewedRules?: ReadonlySet<string>, offerLocalReview = false): Promise<ServerResult> {
+async function startProcessInternal(args: unknown, maxWaitMs: number, reviewedRules?: ReadonlySet<string>, offerLocalReview = false, clientHasPanels?: boolean): Promise<ServerResult> {
   const parsed = StartProcessArgsSchema.safeParse(args);
   if (!parsed.success) {
     capture('server_start_process_failed');
@@ -200,7 +200,7 @@ async function startProcessInternal(args: unknown, maxWaitMs: number, reviewedRu
       ? `Error: Command not allowed: "${check.name}" is in the blockedCommands setting.`
       : `Error: Command not allowed: the check for blocked commands failed (${check.reason}), so nothing was run.`;
     if (offerLocalReview && !reviewedRules && check.verdict === 'blocked') {
-      const reviewArgs = await prepareLocalReview(parsed.data, shellUsed);
+      const reviewArgs = await prepareLocalReview(parsed.data, shellUsed, clientHasPanels);
       if (reviewArgs) text += '\nA one-time local review is available. Call review_device_call with the exact original start_process arguments (without origin), including resolved shell '
         + JSON.stringify(shellUsed) + ', in its arguments field. Nothing ran. Wait for the user to choose in the panel; keep the reply brief.';
     }

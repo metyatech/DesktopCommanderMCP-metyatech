@@ -4,6 +4,7 @@
  */
 
 import type { FilteredStdioServerTransport } from '../custom-stdio.js';
+import { getHttpMcpLogger } from '../http-log-context.js';
 
 // Global reference to the MCP transport (set in index.ts)
 declare global {
@@ -17,6 +18,12 @@ export type LogLevel = 'emergency' | 'alert' | 'critical' | 'error' | 'warning' 
  */
 export function log(level: LogLevel, message: string, data?: any): void {
   try {
+    const httpServer = getHttpMcpLogger();
+    if (httpServer) {
+      void httpServer.sendLoggingMessage({ level: level as any, logger: 'desktop-commander', data: data ? { message, ...data } : message })
+        .catch(() => process.stderr.write(`[Desktop Commander HTTP] ${message}\n`));
+      return;
+    }
     // Check if MCP transport is available
     if (global.mcpTransport) {
       // Always use MCP logging (will buffer if not initialized yet)

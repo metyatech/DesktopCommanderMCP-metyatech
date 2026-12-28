@@ -43,6 +43,13 @@ async function runServer() {
       return;
     }
 
+    // Opt-in authenticated loopback Streamable HTTP. stdio remains the default.
+    if (process.argv[2] === 'http') {
+      const { runHttpServer } = await import('./http-server.js');
+      await runHttpServer();
+      return;
+    }
+
     // Parse command line arguments for onboarding control
     const DISABLE_ONBOARDING = process.argv.includes('--no-onboarding');
     if (DISABLE_ONBOARDING) {

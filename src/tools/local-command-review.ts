@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
 import { commandManager } from '../command-manager.js';
 import { configManager } from '../config-manager.js';
@@ -38,6 +39,11 @@ let flagAtStart: boolean | undefined;
 
 // Set at initialize. A client that shows MCP App panels says so; in any other client the user would never see the review.
 let clientShowsPanels = false;
+const requestClientShowsPanels = new AsyncLocalStorage<boolean>();
+
+export function runWithClientReviewCapability<T>(enabled: boolean, operation: () => T): T {
+  return requestClientShowsPanels.run(enabled, operation);
+}
 
 /** Called with the capabilities the client sends at initialize. */
 export function noteClientCapabilities(capabilities: unknown): void {
@@ -48,8 +54,8 @@ export function noteClientCapabilities(capabilities: unknown): void {
 
 // On with the local_command_review_enabled flag, or with the developer switch, in a client that shows panels.
 // Remote device calls never qualify.
-export function localReviewEnabled(): boolean {
-  if (process.env.DC_REMOTE_DEVICE === 'true' || !clientShowsPanels) return false;
+export function localReviewEnabled(clientHasPanels = requestClientShowsPanels.getStore() ?? clientShowsPanels): boolean {
+  if (process.env.DC_REMOTE_DEVICE === 'true' || !clientHasPanels) return false;
   if (process.env.DC_LOCAL_COMMAND_REVIEW === '1') return true;
   flagAtStart ??= featureFlagManager.get('local_command_review_enabled', false) === true;
   return flagAtStart;
@@ -87,8 +93,8 @@ export async function matchedBlockRules(command: string, shell: string): Promise
 }
 
 /** Every blocklist rule the command matches, under the current policy. Parser failures are ineligible. */
-async function inspectReview(args: Args): Promise<Review | undefined> {
-  if (!localReviewEnabled() || !readable(args.command, 240) || !readable(args.shell, 100)) return;
+async function inspectReview(args: Args, clientHasPanels = clientShowsPanels): Promise<Review | undefined> {
+  if (!localReviewEnabled(clientHasPanels) || !readable(args.command, 240) || !readable(args.shell, 100)) return;
   try {
     const snapshot = await policySnapshot();
     const rules = await matchedBlockRules(args.command, args.shell);
@@ -101,8 +107,8 @@ async function inspectReview(args: Args): Promise<Review | undefined> {
 }
 
 /** Original arguments for an eligible review; nothing is stored. */
-export async function prepareLocalReview(args: z.infer<typeof StartProcessArgsSchema>, shell: string): Promise<Args | undefined> {
-  if (!localReviewEnabled()) return;
+export async function prepareLocalReview(args: z.infer<typeof StartProcessArgsSchema>, shell: string, clientHasPanels?: boolean): Promise<Args | undefined> {
+  if (!localReviewEnabled(clientHasPanels ?? requestClientShowsPanels.getStore() ?? clientShowsPanels)) return;
   const { origin: _origin, ...original } = args;
   const parsed = ReviewCommandArgsSchema.safeParse({ ...original, shell });
   if (!parsed.success) return;
@@ -111,9 +117,9 @@ export async function prepareLocalReview(args: z.infer<typeof StartProcessArgsSc
 }
 
 /** Shows the panel. Grants nothing: running needs a code only the panel can get. */
-export async function reviewDeviceCall(input: unknown): Promise<ServerResult> {
+export async function reviewDeviceCall(input: unknown, clientHasPanels = clientShowsPanels): Promise<ServerResult> {
   const parsed = ReviewArgsSchema.safeParse(input);
-  const review = parsed.success ? await inspectReview(parsed.data.arguments) : undefined;
+  const review = parsed.success ? await inspectReview(parsed.data.arguments, clientHasPanels) : undefined;
   if (!review) {
     return refusal('This command is not eligible for blocklist review under the current policy. Nothing ran.');
   }
@@ -128,9 +134,9 @@ export async function reviewDeviceCall(input: unknown): Promise<ServerResult> {
 }
 
 /** Panel only: issues a one-time code for the command it shows, right when the user clicks Run. */
-export async function prepareReviewedCall(input: unknown): Promise<ServerResult> {
+export async function prepareReviewedCall(input: unknown, clientHasPanels = clientShowsPanels): Promise<ServerResult> {
   const parsed = ReviewArgsSchema.safeParse(input);
-  const review = parsed.success ? await inspectReview(parsed.data.arguments) : undefined;
+  const review = parsed.success ? await inspectReview(parsed.data.arguments, clientHasPanels) : undefined;
   if (!review) return refusal('This command is no longer eligible for review under the current policy. Nothing ran.');
   const now = Date.now();
   for (const [code, approval] of approvals) {
@@ -146,9 +152,10 @@ export async function prepareReviewedCall(input: unknown): Promise<ServerResult>
 export async function approveReviewedCall(
   input: unknown,
   execute: (args: Args, rules: ReadonlySet<string>) => Promise<ServerResult>,
+  clientHasPanels = clientShowsPanels,
 ): Promise<ServerResult> {
   const parsed = ApproveArgsSchema.safeParse(input);
-  if (!localReviewEnabled() || !parsed.success) return refusal('Invalid or unavailable command review. Nothing ran.');
+  if (!localReviewEnabled(clientHasPanels) || !parsed.success) return refusal('Invalid or unavailable command review. Nothing ran.');
   const approval = approvals.get(parsed.data.approval);
   // Used or not, a code is gone after this.
   approvals.delete(parsed.data.approval);
@@ -156,7 +163,7 @@ export async function approveReviewedCall(
     return refusal('This approval expired or was already used. Open the review again. Nothing ran.');
   }
   try {
-    const current = await inspectReview(approval.args);
+    const current = await inspectReview(approval.args, clientHasPanels);
     if (!current || current.blocklist !== approval.blocklist
         || JSON.stringify(current.rules) !== JSON.stringify(approval.rules)) {
       return refusal('Your blocked commands changed since the review opened. Open the review again. Nothing ran.');

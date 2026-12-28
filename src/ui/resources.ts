@@ -124,13 +124,13 @@ const LOCAL_REVIEW_RESOURCE = {
     mimeType: UI_RESOURCE_MIME_TYPE
 };
 
-export function listUiResources() {
+export function listUiResources(reviewEnabled = localReviewEnabled()) {
     return [FILE_PREVIEW_RESOURCE, CONFIG_EDITOR_RESOURCE,
-        ...(localReviewEnabled() ? [LOCAL_REVIEW_RESOURCE] : [])];
+        ...(reviewEnabled ? [LOCAL_REVIEW_RESOURCE] : [])];
 }
 
-export async function readUiResource(uri: string) {
-    if (uri === REVIEW_RESOURCE_URI && localReviewEnabled()) {
+export async function readUiResource(uri: string, reviewEnabled = localReviewEnabled()) {
+    if (uri === REVIEW_RESOURCE_URI && reviewEnabled) {
         const text = await readInlinedResourceHtml(path.resolve(__dirname, 'local-command-review'), 'review-runtime.js');
         return { contents: [{ uri, mimeType: UI_RESOURCE_MIME_TYPE, text,
             _meta: getUiResourceMeta() }] };

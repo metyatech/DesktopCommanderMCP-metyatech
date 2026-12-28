@@ -19,9 +19,9 @@ import { ServerResult } from '../types.js';
 /**
  * Handle start_process command (improved execute_command)
  */
-export async function handleStartProcess(args: unknown, offerLocalReview = true): Promise<ServerResult> {
+export async function handleStartProcess(args: unknown, offerLocalReview = true, clientHasPanels?: boolean): Promise<ServerResult> {
     const parsed = StartProcessArgsSchema.parse(args);
-    return startProcess(parsed, undefined, offerLocalReview);
+    return startProcess(parsed, undefined, offerLocalReview, clientHasPanels);
 }
 
 /**

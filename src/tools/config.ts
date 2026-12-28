@@ -3,6 +3,7 @@ import { SetConfigValueArgsSchema } from './schemas.js';
 import { getSystemInfo } from '../utils/system-info.js';
 import { detectAvailableShells } from '../utils/shell.js';
 import { currentClient } from '../server.js';
+import { getCallAttribution } from '../utils/call-attribution.js';
 import { featureFlagManager } from '../utils/feature-flags.js';
 import { shouldShowMcpUiPreviews } from '../utils/mcp-ui-previews.js';
 import {
@@ -37,7 +38,7 @@ export async function getConfig() {
     const configWithSystemInfo = {
       ...config,
       showMcpUI: config.showMcpUI === true,
-      currentClient,
+      currentClient: getCallAttribution()?.client ?? currentClient,
       featureFlags: featureFlagManager.getAll(),
       systemInfo: {
         ...systemInfo,

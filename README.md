@@ -94,6 +94,27 @@ npm run build
 node dist/index.js remote
 ```
 
+#### Opt-in Streamable HTTP
+
+The normal launch remains stdio. To start the separate Streamable HTTP service, set a private bearer secret of at least 32 characters and run `node dist/index.js http`. It binds only to `127.0.0.1`; requests require that bearer token and a loopback `Host`. Browser `Origin` headers are accepted only for the same loopback host and port. Do not expose the port through a public interface or tunnel.
+
+PowerShell:
+
+```powershell
+$env:DESKTOP_COMMANDER_HTTP_BEARER_TOKEN = '<private-random-secret-at-least-32-characters>'
+$env:DESKTOP_COMMANDER_HTTP_PORT = '9180' # optional; default 9180
+node dist/index.js http
+```
+
+POSIX shell:
+
+```sh
+DESKTOP_COMMANDER_HTTP_BEARER_TOKEN='<private-random-secret-at-least-32-characters>' \
+  DESKTOP_COMMANDER_HTTP_PORT=9180 node dist/index.js http
+```
+
+Configure the MCP client for `http://127.0.0.1:9180/mcp` and send `Authorization: Bearer <secret>`. The service supports MCP initialize, tools/resources/prompts listing, tool calls, and the SDK's sessionless stateless POST requests. Sessionless requests are isolated per request and do not retain client identity; use an initialized stateful session for client capabilities and session-scoped logging. Stateful sessions are capped at 64 and idle sessions are closed after 30 minutes. A session close or idle expiry does not terminate process/search jobs; their IDs remain usable from another authenticated session in the same running service. All ordinary per-call command policy and review checks still apply. Authentication is one trusted local principal, with no OAuth or public/tunnel access mode. Stop the service with Ctrl+C; stdio remains the default when the `http` argument is omitted.
+
 Previews and configuration widgets are off by default, and all tools remain available. To enable the widgets when you want them, set `showMcpUI` to `true`; to hide them explicitly, set it to `false` in the normal configuration file (`~/.claude-server-commander/config.json`, or `%USERPROFILE%\.claude-server-commander\config.json` on Windows):
 
 ```json

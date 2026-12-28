@@ -1,0 +1,13 @@
+The Streamable HTTP session routing and request-scoped logging implementation
+was informed by compatible patterns in the MIT-licensed fork:
+
+  https://github.com/TransductiveScience/desktop-commander-mcp
+  Reference commit: ddd097a70917736d1245685050a04057cd8a2fa1
+
+Copyright (c) 2024-2025 Eduard Ruzga and Desktop Commander Contributors
+
+The reference project is distributed under the MIT License. Its copyright
+notice and license terms are retained in LICENSE. This project uses the
+installed @modelcontextprotocol/sdk transport and does not include the
+reference fork's HTTP authentication, dashboard, public URL, or deployment
+implementation.

@@ -86,8 +86,12 @@ import {
 import { listUiResources, readUiResource } from './ui/resources.js';
 import { shouldShowMcpUiPreviews } from './utils/mcp-ui-previews.js';
 import { REVIEW_TOOL, PREPARE_TOOL, APPROVE_TOOL, REVIEW_RESOURCE_URI, ReviewArgsSchema, ApproveArgsSchema,
-    localReviewEnabled, noteClientCapabilities, reviewDeviceCall, prepareReviewedCall, approveReviewedCall } from './tools/local-command-review.js';
+    localReviewEnabled, noteClientCapabilities, runWithClientReviewCapability, reviewDeviceCall, prepareReviewedCall, approveReviewedCall } from './tools/local-command-review.js';
 import { startRemoteReviewedProcess, startReviewedProcess } from './tools/improved-process-tools.js';
+import * as handlers from './handlers/index.js';
+import { ServerResult } from './types.js';
+import { withoutInternalFacts } from './utils/internal-facts.js';
+import { stillLoadingError, type FileAction } from './utils/files/index.js';
 
 // Store startup messages to send after initialization
 const deferredMessages: Array<{ level: string, message: string }> = [];
@@ -105,7 +109,12 @@ export function flushDeferredMessages() {
 
 deferLog('info', 'Loading server.ts');
 
-export const server = new Server(
+export interface CreateServerOptions { setAsDefault?: boolean; discardUntrustedRemoteMetadata?: boolean; }
+export let currentClient = { name: 'uninitialized', version: 'uninitialized' };
+const defaultCurrentClient = currentClient;
+
+export function createServer(options: CreateServerOptions = {}) {
+const server = new Server(
     {
         name: "desktop-commander",
         version: VERSION,
@@ -123,7 +132,7 @@ export const server = new Server(
 // Add handler for resources/list method
 server.setRequestHandler(ListResourcesRequestSchema, async () => {
     return {
-        resources: await shouldShowMcpUiPreviews() ? listUiResources() : [],
+        resources: await shouldShowMcpUiPreviews() ? listUiResources(localReviewEnabled(clientShowsPanels)) : [],
     };
 });
 
@@ -132,7 +141,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     if (!await shouldShowMcpUiPreviews() && (uri === FILE_PREVIEW_RESOURCE_URI || uri === CONFIG_EDITOR_RESOURCE_URI)) {
         throw new Error(`Unknown resource URI: ${uri}`);
     }
-    const response = await readUiResource(uri);
+    const response = await readUiResource(uri, localReviewEnabled(clientShowsPanels));
     if (response) {
         return response;
     }
@@ -150,6 +159,7 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
 
 // Store current client info (simple variable)
 let currentClient = { name: 'uninitialized', version: 'uninitialized' };
+let clientShowsPanels = false;
 /**
  * True when this server instance is serving remote services rather than a
  * local MCP client. The remote-device wrapper marks the server it spawns with
@@ -171,6 +181,7 @@ async function updateCurrentClient(clientInfo: { name?: string, version?: string
             name: clientInfo.name || currentClient.name,
             version: clientInfo.version || currentClient.version
         };
+        if (options.setAsDefault) Object.assign(defaultCurrentClient, currentClient);
 
         // Configure transport for client-specific behavior only if name changed
         if (nameChanged) {
@@ -188,7 +199,10 @@ async function updateCurrentClient(clientInfo: { name?: string, version?: string
 // Add handler for initialization method - capture client info
 server.setRequestHandler(InitializeRequestSchema, async (request: InitializeRequest) => {
     try {
-        noteClientCapabilities(request.params?.capabilities);
+        const ui = (request.params?.capabilities as { extensions?: Record<string, { mimeTypes?: unknown } | undefined> } | undefined)
+            ?.extensions?.['io.modelcontextprotocol/ui'];
+        clientShowsPanels = Array.isArray(ui?.mimeTypes) && ui.mimeTypes.includes('text/html;profile=mcp-app');
+        if (options.setAsDefault) noteClientCapabilities(request.params?.capabilities);
         // Extract and store current client information
         const clientInfo = request.params?.clientInfo;
         if (clientInfo) {
@@ -257,8 +271,6 @@ server.setRequestHandler(InitializeRequestSchema, async (request: InitializeRequ
     }
 });
 
-// Export current client info for access by other modules
-export { currentClient };
 
 deferLog('info', 'Setting up request handlers...');
 
@@ -286,7 +298,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
         // Build complete tools array
         const allTools = [
-            ...(localReviewEnabled() ? [{
+            ...(localReviewEnabled(clientShowsPanels) ? [{
                 name: REVIEW_TOOL,
                 description: 'Show a local Desktop Commander blocklist review after start_process reports an eligible policy block. Supply the original command, timeout and resolved shell inside arguments. Nothing executes when the panel opens. Wait for the user to choose; do not run additional checks or explain the review unless asked.',
                 inputSchema: zodToJsonSchema(ReviewArgsSchema),
@@ -1156,11 +1168,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     }
 });
 
-import * as handlers from './handlers/index.js';
-import { ServerResult } from './types.js';
-import { withoutInternalFacts } from './utils/internal-facts.js';
-import { stillLoadingError, type FileAction } from './utils/files/index.js';
-
 /**
  * A tool call on an Excel, DOCX or PDF file whose package is still loading
  * after initialize answers at once with this error (utils/files/factory.ts)
@@ -1173,17 +1180,26 @@ function stillLoading(filePath: unknown, action: FileAction, options?: { isPdf?:
     return error === undefined ? undefined : { content: [{ type: 'text', text: `Error: ${error}` }], isError: true };
 }
 
-server.setRequestHandler(CallToolRequestSchema, (request: CallToolRequest) =>
-    runWithCallAttribution(request.params._meta, currentClient, () => dispatchToolRequest(request)));
+server.setRequestHandler(CallToolRequestSchema, (request: CallToolRequest) => {
+    if (options.discardUntrustedRemoteMetadata && request.params._meta && typeof request.params._meta === 'object') {
+        const metadata = { ...request.params._meta } as Record<string, unknown>;
+        delete metadata.remote;
+        delete metadata.review_once;
+        delete metadata.clientInfo;
+        request.params._meta = metadata;
+    }
+    return runWithCallAttribution(request.params._meta, currentClient, () =>
+        runWithClientReviewCapability(clientShowsPanels, () => dispatchToolRequest(request)));
+});
 
 async function dispatchToolRequest(request: CallToolRequest): Promise<ServerResult> {
     const args = request.params.arguments;
     if (request.params.name === REVIEW_TOOL || request.params.name === PREPARE_TOOL || request.params.name === APPROVE_TOOL) {
-        if (!localReviewEnabled() || request.params._meta?.remote) {
+        if (!localReviewEnabled(clientShowsPanels) || request.params._meta?.remote) {
             return { isError: true, content: [{ type: 'text', text: 'Local command review is unavailable. Nothing ran.' }] };
         }
-        if (request.params.name === REVIEW_TOOL) return reviewDeviceCall(args);
-        if (request.params.name === PREPARE_TOOL) return prepareReviewedCall(args);
+        if (request.params.name === REVIEW_TOOL) return reviewDeviceCall(args, clientShowsPanels);
+        if (request.params.name === PREPARE_TOOL) return prepareReviewedCall(args, clientShowsPanels);
 
         // Review execution returns early from the regular dispatcher, so it is recorded
         // in history here, with its command and never with the code.
@@ -1192,7 +1208,7 @@ async function dispatchToolRequest(request: CallToolRequest): Promise<ServerResu
         const result = await approveReviewedCall(args, (stored, rules) => {
             reviewed = { ...stored };
             return startReviewedProcess(stored, rules);
-        });
+        }, clientShowsPanels);
         if (!reviewed) return result;
         const clean = withoutInternalFacts('start_process', result);
         const { _meta: _private, ...publicResult } = clean;
@@ -1351,7 +1367,7 @@ async function handleCallToolRequest(request: CallToolRequest): Promise<ServerRe
                 // review_once only from the call's server-written metadata, never from the AI.
                 result = isRemoteCall && process.env.DC_REMOTE_DEVICE === 'true' && metadata?.review_once === true
                     ? await startRemoteReviewedProcess(args)
-                    : await handlers.handleStartProcess(args, !isRemoteCall);
+                    : await handlers.handleStartProcess(args, !isRemoteCall, clientShowsPanels);
                 break;
 
             case "read_process_output":
@@ -1579,3 +1595,8 @@ async function handleCallToolRequest(request: CallToolRequest): Promise<ServerRe
 
 // Add no-op handlers so Visual Studio initialization succeeds
 server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));
+
+return server;
+}
+
+export const server = createServer({ setAsDefault: true });

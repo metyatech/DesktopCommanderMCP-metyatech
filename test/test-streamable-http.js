@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
+import { createTestEnv } from './helpers/test-env.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { serverTransport } from './helpers/mcp-server.js';
+import { closeClient } from './helpers/close-client.js';
+import { idleHttpSessionIds } from '../dist/http-server.js';
+
+const SECRET = 'test-only-http-secret-0123456789abcdef';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+assert.deepEqual(idleHttpSessionIds(new Map([
+  ['idle', { active: 0, lastUsed: 100 }],
+  ['busy', { active: 1, lastUsed: 0 }],
+  ['fresh', { active: 0, lastUsed: 950 }],
+]), 1_000, 900), ['idle'], 'idle cleanup must select only expired inactive sessions');
+
+async function freePort() {
+  const server = net.createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+function send(port, body, { token = SECRET, host, origin, session, method = 'POST' } = {}) {
+  const headers = { accept: 'application/json, text/event-stream' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (host) headers.host = host;
+  if (origin) headers.origin = origin;
+  if (session) headers['mcp-session-id'] = session;
+  if (method === 'POST') headers['content-type'] = 'application/json';
+  return fetch(`http://127.0.0.1:${port}/mcp`, {
+    method,
+    headers,
+    body: method === 'POST' ? JSON.stringify(body) : undefined,
+  });
+}
+
+async function initialize(port, name, panel = false) {
+  const response = await send(port, {
+    jsonrpc: '2.0', id: `${name}-init`, method: 'initialize',
+    params: {
+      protocolVersion: '2025-03-26',
+      capabilities: panel ? { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } } : {},
+      clientInfo: { name, version: '1.0.0' },
+    },
+  });
+  if (response.status !== 200) throw new Error(`initialize failed: ${response.status} ${await response.text()}`);
+  const session = response.headers.get('mcp-session-id');
+  assert.ok(session, 'stateful initialize should return a session id');
+  const initialized = await send(port, { jsonrpc: '2.0', method: 'notifications/initialized' }, { session });
+  assert.equal(initialized.status, 202);
+  return session;
+}
+
+function sendWithHost(port, host, origin) {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  return new Promise((resolve, reject) => {
+    const request = http.request({ hostname: '127.0.0.1', port, path: '/mcp', method: 'POST', headers: {
+      host, ...(origin ? { origin } : {}), authorization: `Bearer ${SECRET}`, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream', 'content-length': Buffer.byteLength(body),
+    } }, response => {
+      response.resume();
+      response.on('end', () => resolve(response.statusCode));
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+}
+
+async function callTool(port, session, id, name, args = {}, metadata) {
+  const response = await send(port, {
+    jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args, ...(metadata ? { _meta: metadata } : {}) },
+  }, { session });
+  if (response.status !== 200) throw new Error(`tool call failed: ${response.status} ${await response.text()}`);
+  return response.json();
+}
+
+async function run() {
+  const testEnv = createTestEnv();
+  const blockedName = 'node';
+  const configDir = path.join(testEnv.home, '.claude-server-commander');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify({ blockedCommands: [blockedName], allowedDirectories: [testEnv.home] }));
+  fs.writeFileSync(path.join(testEnv.home, 'http-search-cross-session-target-unique.txt'), 'search fixture');
+  const stdioClient = new Client({ name: 'http-regression-stdio', version: '1.0.0' }, { capabilities: {} });
+  try {
+    await stdioClient.connect(serverTransport({ env: testEnv.env }), { timeout: 30_000 });
+    assert.ok((await stdioClient.listTools()).tools.some(tool => tool.name === 'start_process'));
+  } catch (error) {
+    testEnv.cleanup();
+    throw error;
+  } finally {
+    await closeClient(stdioClient).catch(() => {});
+  }
+  const port = await freePort();
+  const missingSecretEnv = { ...testEnv.env, DESKTOP_COMMANDER_HTTP_PORT: String(port) };
+  delete missingSecretEnv.DESKTOP_COMMANDER_HTTP_BEARER_TOKEN;
+  const missingSecretServer = spawn(process.execPath, [path.join(ROOT, 'dist/index.js'), 'http'], {
+    cwd: ROOT, env: missingSecretEnv, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let missingSecretStderr = '';
+  let missingSecretStdout = '';
+  missingSecretServer.stderr.on('data', chunk => { missingSecretStderr += chunk.toString(); });
+  missingSecretServer.stdout.on('data', chunk => { missingSecretStdout += chunk.toString(); });
+  const [missingSecretExit] = await once(missingSecretServer, 'exit');
+  assert.notEqual(missingSecretExit, 0, 'HTTP startup without its required bearer secret must fail closed');
+  assert.match(missingSecretStderr + missingSecretStdout, /DESKTOP_COMMANDER_HTTP_BEARER_TOKEN/);
+  const child = spawn(process.execPath, [path.join(ROOT, 'dist/index.js'), 'http'], {
+    cwd: ROOT,
+    env: { ...testEnv.env, DESKTOP_COMMANDER_HTTP_BEARER_TOKEN: SECRET, DESKTOP_COMMANDER_HTTP_PORT: String(port), DC_LOCAL_COMMAND_REVIEW: '1' },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+  try {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) throw new Error(`HTTP server exited: ${stderr}`);
+      try { await send(port, {}, { token: 'wrong' }); break; } catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+    }
+
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, { token: null })).status, 401);
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, { token: 'wrong' })).status, 401);
+    assert.equal(await sendWithHost(port, 'attacker.example', undefined), 403);
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, { origin: 'https://attacker.example' })).status, 403);
+
+    const sessions = await Promise.all(Array.from({ length: 5 }, (_, i) => initialize(port, `http-client-${i}`, i === 0)));
+    const stateless = await send(port, { jsonrpc: '2.0', id: 'stateless-list', method: 'tools/list' });
+    assert.equal(stateless.status, 200, `SDK stateless POST request failed: ${await stateless.text()}`);
+    const lists = await Promise.all(sessions.map((session, i) => send(port, { jsonrpc: '2.0', id: `list-${i}`, method: 'tools/list' }, { session })));
+    const toolLists = await Promise.all(lists.map(response => response.json()));
+    assert.ok(toolLists[0].result.tools.some(tool => tool.name === 'review_device_call'));
+    assert.ok(toolLists.slice(1).every(result => !result.result.tools.some(tool => tool.name === 'review_device_call')));
+
+    const extraSessions = await Promise.all(Array.from({ length: 59 }, (_, i) => initialize(port, `capacity-client-${i}`)));
+    const overCapacity = await send(port, {
+      jsonrpc: '2.0', id: 'over-capacity', method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'over-capacity', version: '1' } },
+    });
+    assert.equal(overCapacity.status, 503, 'session creation must stop at the configured bound');
+    await send(port, undefined, { session: extraSessions[0], method: 'DELETE' });
+    assert.equal((await initialize(port, 'capacity-released')).length > 0, true, 'closing a session should release its slot');
+
+    const latencies = [];
+    const concurrent = await Promise.all(Array.from({ length: 100 }, async (_, i) => {
+      const client = i % sessions.length;
+      const startedAt = performance.now();
+      const result = await callTool(port, sessions[client], `call-${client}-${i}`, 'get_config');
+      latencies.push(performance.now() - startedAt);
+      return { client, result };
+    }));
+    for (const { client, result } of concurrent) {
+      assert.equal(result.result?.isError, undefined);
+      const text = result.result.content.map(block => block.text || '').join('\n');
+      assert.match(text, new RegExp(`"name": "http-client-${client}"`), 'request client context leaked across sessions');
+    }
+    const spoofedAttribution = await callTool(port, sessions[2], 'spoofed-attribution', 'get_config', {}, {
+      remote: true, review_once: true, clientInfo: { name: 'spoofed-client', version: '9.9.9' },
+    });
+    assert.match(spoofedAttribution.result.content.map(block => block.text || '').join('\n'), /"name": "http-client-2"/);
+    assert.doesNotMatch(spoofedAttribution.result.content.map(block => block.text || '').join('\n'), /spoofed-client/);
+
+    const blockedCommand = 'node -e "console.log(\'blocked\')"';
+    const blocked = await callTool(port, sessions[0], 'blocked', 'start_process', { command: blockedCommand, timeout_ms: 100 });
+    assert.equal(blocked.result?.isError, true, JSON.stringify(blocked));
+    const review = await callTool(port, sessions[0], 'review', 'review_device_call', { arguments: { command: blockedCommand, timeout_ms: 100, shell: process.platform === 'win32' ? 'powershell.exe' : '/bin/bash' } });
+    if (review.result?.isError) throw new Error(`Review diagnostic: ${JSON.stringify(review)}`);
+    assert.equal(review.result?.structuredContent?.status, 'awaiting_user', JSON.stringify(review));
+    assert.match(blocked.result.content[0].text, /not allowed|blocked/i);
+    const unreviewable = await callTool(port, sessions[1], 'blocked-no-panel', 'start_process', { command: blockedCommand, timeout_ms: 100 });
+    assert.equal(unreviewable.result?.isError, true);
+    assert.doesNotMatch(unreviewable.result.content[0].text, /review_device_call/, 'client without review UI must not receive an unusable approval path');
+
+    const search = await callTool(port, sessions[2], 'start-search', 'start_search', {
+      path: testEnv.home, pattern: 'http-search-cross-session-target-unique', searchType: 'files', timeout_ms: 10_000,
+    });
+    assert.equal(search.result?.isError, undefined, JSON.stringify(search));
+    const searchText = search.result.content.map(block => block.text || '').join('\n');
+    const searchId = search.result.structuredContent?.sessionId || /session:\s*(\S+)/i.exec(searchText)?.[1];
+    assert.ok(searchId, 'start_search should return its existing session id');
+    const searchResults = await callTool(port, sessions[3], 'continue-search', 'get_more_search_results', { sessionId: searchId, offset: 0, length: 10 });
+    assert.match(searchResults.result.content.map(block => block.text || '').join('\n'), /http-search-cross-session-target-unique\.txt/);
+
+    const delayedCommand = process.platform === 'win32'
+      ? 'Start-Sleep -Seconds 2; Write-Output HTTP_PROCESS_DONE'
+      : 'sleep 2; printf HTTP_PROCESS_DONE';
+    const started = await callTool(port, sessions[0], 'long-process', 'start_process', { command: delayedCommand, timeout_ms: 100 });
+    const startedText = started.result.content.map(block => block.text || '').join('\n');
+    const processId = started.result.structuredContent?.pid || /PID[: ]+(\d+)/i.exec(startedText)?.[1] || /process(?:\s+)?id[: ]+(\d+)/i.exec(startedText)?.[1];
+    assert.ok(processId, `start_process did not return a process id: ${startedText}`);
+    const closedProcessSession = await send(port, undefined, { session: sessions[0], method: 'DELETE' });
+    assert.ok([200, 202].includes(closedProcessSession.status), `process session close returned ${closedProcessSession.status}`);
+    await new Promise(resolve => setTimeout(resolve, 2400));
+    const output = await callTool(port, sessions[1], 'read-process', 'read_process_output', { pid: Number(processId), timeout_ms: 1000 });
+    assert.match(output.result.content.map(block => block.text || '').join('\n'), /HTTP_PROCESS_DONE/);
+
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 'closed', method: 'tools/list' }, { session: sessions[0] })).status, 404);
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 'still-live', method: 'tools/list' }, { session: sessions[1] })).status, 200);
+
+    latencies.sort((a, b) => a - b);
+    console.log(`Streamable HTTP tests passed: 100 calls, p50=${latencies[49].toFixed(1)}ms, p95=${latencies[94].toFixed(1)}ms, one service process (pid ${child.pid})`);
+  } finally {
+    child.kill('SIGTERM');
+    const shutdownObserved = await Promise.race([
+      once(child, 'exit').then(() => true),
+      new Promise(resolve => setTimeout(() => resolve(false), 5000)),
+    ]);
+    testEnv.cleanup();
+    assert.equal(shutdownObserved, true, `HTTP service did not shut down gracefully: ${stderr}`);
+  }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1; });
