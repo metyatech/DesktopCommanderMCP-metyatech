@@ -60,7 +60,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
 }
 
-interface Session { server: ReturnType<typeof createServer>; transport: StreamableHTTPServerTransport; active: number; lastUsed: number; }
+interface Session { server: ReturnType<typeof createServer>; transport: StreamableHTTPServerTransport; active: number; lastUsed: number; retired?: boolean; closeStarted?: boolean; }
 
 export function idleHttpSessionIds(
   sessions: Iterable<[string, Pick<Session, 'active' | 'lastUsed'>]>,
@@ -72,15 +72,54 @@ export function idleHttpSessionIds(
     .map(([id]) => id);
 }
 
+export function leastRecentlyUsedIdleHttpSessionId(
+  sessions: Iterable<[string, Pick<Session, 'active' | 'lastUsed'>]>,
+): string | undefined {
+  let selected: string | undefined;
+  let oldest = Infinity;
+  for (const [id, entry] of sessions) {
+    if (entry.active === 0 && entry.lastUsed < oldest) { selected = id; oldest = entry.lastUsed; }
+  }
+  return selected;
+}
+
 function makeRouter() {
   const sessions = new Map<string, Session>();
   let closing = false;
   let pendingSessions = 0;
+  const pendingWaiters = new Set<() => void>();
 
-  async function closeEntry(id: string, entry: Session): Promise<void> {
-    if (sessions.get(id) !== entry) return;
-    sessions.delete(id);
+  async function closeEntry(id: string | undefined, entry: Session): Promise<void> {
+    if (entry.closeStarted) return;
+    if (id && sessions.get(id) === entry) sessions.delete(id);
+    entry.retired = true;
+    if (entry.active !== 0) return;
+    entry.closeStarted = true;
     await entry.server.close().catch(() => {});
+  }
+
+  function trackResponse(entry: Session, res: ServerResponse): void {
+    entry.active += 1;
+    entry.lastUsed = Date.now();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      res.off('finish', release);
+      res.off('close', release);
+      entry.active = Math.max(0, entry.active - 1);
+      entry.lastUsed = Date.now();
+      if (entry.retired && entry.active === 0) void closeEntry(undefined, entry);
+    };
+    res.once('finish', release);
+    res.once('close', release);
+    if (res.writableFinished || res.destroyed) release();
+  }
+
+  function releasePending(): void {
+    pendingSessions -= 1;
+    for (const resolve of pendingWaiters) resolve();
+    pendingWaiters.clear();
   }
 
   async function route(req: IncomingMessage, res: ServerResponse, body?: unknown): Promise<void> {
@@ -91,16 +130,31 @@ function makeRouter() {
     if (id && !entry) { reply(res, 404, { jsonrpc: '2.0', error: { code: -32000, message: 'No session found for that ID' }, id: null }); return; }
 
     if (req.method === 'POST' && !id && isInitializeRequest(body)) {
-      if (sessions.size + pendingSessions >= MAX_SESSIONS) { reply(res, 503, { error: 'Session capacity reached; retry later' }); return; }
+      let reclamation: Promise<void> | undefined;
+      while (sessions.size + pendingSessions >= MAX_SESSIONS) {
+        const victimId = leastRecentlyUsedIdleHttpSessionId(sessions);
+        const victim = victimId ? sessions.get(victimId) : undefined;
+        if (!victimId || !victim) { reply(res, 503, { error: 'Session capacity reached; all sessions are active' }); return; }
+        reclamation = closeEntry(victimId, victim);
+      }
       pendingSessions += 1;
       const server = createServer({ discardUntrustedRemoteMetadata: true });
       let initializedId: string | undefined;
+      let reservationReleased = false;
+      const releaseReservation = () => {
+        if (reservationReleased) return;
+        reservationReleased = true;
+        releasePending();
+      };
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         enableJsonResponse: true,
         onsessioninitialized(sessionId) {
           initializedId = sessionId;
-          sessions.set(sessionId, { server, transport, active: 1, lastUsed: Date.now() });
+          const entry: Session = { server, transport, active: 0, lastUsed: Date.now() };
+          sessions.set(sessionId, entry);
+          trackResponse(entry, res);
+          releaseReservation();
         },
         onsessionclosed(sessionId) {
           const value = sessions.get(sessionId);
@@ -108,15 +162,13 @@ function makeRouter() {
         },
       });
       try {
+        await reclamation;
         await server.connect(transport);
         await runWithHttpMcpLogger(server, () => transport.handleRequest(req, res, body));
       }
       finally {
-        pendingSessions -= 1;
-        if (initializedId) {
-          const stored = sessions.get(initializedId);
-          if (stored) { stored.active = Math.max(0, stored.active - 1); stored.lastUsed = Date.now(); }
-        } else {
+        releaseReservation();
+        if (!initializedId) {
           await transport.close().catch(() => {});
           await server.close().catch(() => {});
         }
@@ -134,10 +186,9 @@ function makeRouter() {
       return;
     }
     if (!entry) { reply(res, 400, { error: 'A session is required for this request' }); return; }
-    entry.active += 1;
-    entry.lastUsed = Date.now();
+    trackResponse(entry, res);
     try { await runWithHttpMcpLogger(entry.server, () => entry.transport.handleRequest(req, res, req.method === 'POST' ? body : undefined)); }
-    finally { entry.active -= 1; entry.lastUsed = Date.now(); }
+    finally { if (!res.headersSent && !res.writableEnded) res.end(); }
   }
 
   const sweep = setInterval(() => {
@@ -155,6 +206,7 @@ function makeRouter() {
     async close() {
       closing = true;
       clearInterval(sweep);
+      while (pendingSessions > 0) await new Promise<void>(resolve => pendingWaiters.add(resolve));
       const entries = [...sessions.entries()];
       await Promise.allSettled(entries.map(async ([id, entry]) => {
         sessions.delete(id);

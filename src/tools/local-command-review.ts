@@ -108,11 +108,12 @@ async function inspectReview(args: Args, clientHasPanels = clientShowsPanels): P
 
 /** Original arguments for an eligible review; nothing is stored. */
 export async function prepareLocalReview(args: z.infer<typeof StartProcessArgsSchema>, shell: string, clientHasPanels?: boolean): Promise<Args | undefined> {
-  if (!localReviewEnabled(clientHasPanels ?? requestClientShowsPanels.getStore() ?? clientShowsPanels)) return;
+  const effectiveClientHasPanels = clientHasPanels ?? requestClientShowsPanels.getStore() ?? clientShowsPanels;
+  if (!localReviewEnabled(effectiveClientHasPanels)) return;
   const { origin: _origin, ...original } = args;
   const parsed = ReviewCommandArgsSchema.safeParse({ ...original, shell });
   if (!parsed.success) return;
-  const review = await inspectReview(parsed.data);
+  const review = await inspectReview(parsed.data, effectiveClientHasPanels);
   return review ? parsed.data : undefined;
 }
 

@@ -10,7 +10,7 @@ import { createTestEnv } from './helpers/test-env.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { serverTransport } from './helpers/mcp-server.js';
 import { closeClient } from './helpers/close-client.js';
-import { idleHttpSessionIds } from '../dist/http-server.js';
+import { idleHttpSessionIds, leastRecentlyUsedIdleHttpSessionId } from '../dist/http-server.js';
 
 const SECRET = 'test-only-http-secret-0123456789abcdef';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -20,6 +20,11 @@ assert.deepEqual(idleHttpSessionIds(new Map([
   ['busy', { active: 1, lastUsed: 0 }],
   ['fresh', { active: 0, lastUsed: 950 }],
 ]), 1_000, 900), ['idle'], 'idle cleanup must select only expired inactive sessions');
+assert.equal(leastRecentlyUsedIdleHttpSessionId(new Map([
+  ['old-idle', { active: 0, lastUsed: 10 }],
+  ['busy', { active: 1, lastUsed: 0 }],
+  ['new-idle', { active: 0, lastUsed: 20 }],
+])), 'old-idle', 'capacity reclamation must choose the least recently used inactive session');
 
 async function freePort() {
   const server = net.createServer();
@@ -141,14 +146,38 @@ async function run() {
     assert.ok(toolLists[0].result.tools.some(tool => tool.name === 'review_device_call'));
     assert.ok(toolLists.slice(1).every(result => !result.result.tools.some(tool => tool.name === 'review_device_call')));
 
-    const extraSessions = await Promise.all(Array.from({ length: 59 }, (_, i) => initialize(port, `capacity-client-${i}`)));
-    const overCapacity = await send(port, {
-      jsonrpc: '2.0', id: 'over-capacity', method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'over-capacity', version: '1' } },
-    });
-    assert.equal(overCapacity.status, 503, 'session creation must stop at the configured bound');
-    await send(port, undefined, { session: extraSessions[0], method: 'DELETE' });
-    assert.equal((await initialize(port, 'capacity-released')).length > 0, true, 'closing a session should release its slot');
+    const staleCandidate = await initialize(port, 'capacity-stale-candidate');
+    await Promise.all(Array.from({ length: 58 }, (_, i) => initialize(port, `capacity-client-${i}`)));
+    await Promise.all(sessions.map((session, i) => send(port, { jsonrpc: '2.0', id: `warm-${i}`, method: 'tools/list' }, { session })));
+
+    const getController = new AbortController();
+    const getStream = await fetch(`http://127.0.0.1:${port}/mcp`, { method: 'GET', signal: getController.signal, headers: {
+      authorization: `Bearer ${SECRET}`, accept: 'text/event-stream', 'mcp-session-id': sessions[3],
+    } });
+    assert.equal(getStream.status, 200, `SDK GET event stream failed: ${getStream.status}`);
+    const getProtectedReplacement = await initialize(port, 'capacity-get-protected-replacement');
+    assert.ok(getProtectedReplacement);
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 'get-survived', method: 'tools/list' }, { session: sessions[3] })).status, 200,
+      'capacity reclamation must retain a session while its GET event stream is open');
+    getController.abort();
+    await getStream.body?.cancel().catch(() => {});
+
+    const activeRequest = send(port, {
+      jsonrpc: '2.0', id: 'active-at-capacity', method: 'tools/call',
+      params: { name: 'start_process', arguments: {
+        command: process.platform === 'win32' ? 'Start-Sleep -Seconds 2; Write-Output ACTIVE_HTTP' : 'sleep 2; printf ACTIVE_HTTP',
+        timeout_ms: 1000,
+      } },
+    }, { session: sessions[4] });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const protectedReplacement = await initialize(port, 'capacity-protected-replacement');
+    assert.ok(protectedReplacement);
+    const activeResult = await activeRequest;
+    assert.equal(activeResult.status, 200);
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 'active-survived', method: 'tools/list' }, { session: sessions[4] })).status, 200,
+      'capacity reclamation must not evict a session with an in-flight response');
+    const concurrentInitializations = await Promise.all(Array.from({ length: 12 }, (_, i) => initialize(port, `parallel-capacity-${i}`)));
+    assert.equal(concurrentInitializations.length, 12, 'concurrent fresh sessions must reclaim distinct idle slots without exceeding the bound');
 
     const latencies = [];
     const concurrent = await Promise.all(Array.from({ length: 100 }, async (_, i) => {
@@ -172,6 +201,7 @@ async function run() {
     const blockedCommand = 'node -e "console.log(\'blocked\')"';
     const blocked = await callTool(port, sessions[0], 'blocked', 'start_process', { command: blockedCommand, timeout_ms: 100 });
     assert.equal(blocked.result?.isError, true, JSON.stringify(blocked));
+    assert.match(blocked.result.content[0].text, /Call review_device_call/, 'panel-capable HTTP start_process must offer the review action inline');
     const review = await callTool(port, sessions[0], 'review', 'review_device_call', { arguments: { command: blockedCommand, timeout_ms: 100, shell: process.platform === 'win32' ? 'powershell.exe' : '/bin/bash' } });
     if (review.result?.isError) throw new Error(`Review diagnostic: ${JSON.stringify(review)}`);
     assert.equal(review.result?.structuredContent?.status, 'awaiting_user', JSON.stringify(review));
@@ -206,8 +236,18 @@ async function run() {
     assert.equal((await send(port, { jsonrpc: '2.0', id: 'closed', method: 'tools/list' }, { session: sessions[0] })).status, 404);
     assert.equal((await send(port, { jsonrpc: '2.0', id: 'still-live', method: 'tools/list' }, { session: sessions[1] })).status, 200);
 
+    for (let i = 0; i < 120; i += 1) {
+      const fresh = await initialize(port, `fresh-cycle-${i}`);
+      const startedAt = performance.now();
+      const result = await callTool(port, fresh, `fresh-cycle-call-${i}`, 'get_config');
+      latencies.push(performance.now() - startedAt);
+      assert.equal(result.result?.isError, undefined, `fresh session call ${i} failed`);
+    }
+    assert.equal((await send(port, { jsonrpc: '2.0', id: 'stale-session', method: 'tools/list' }, { session: staleCandidate })).status, 404,
+      'an idle LRU session must become stale after capacity reclamation');
+
     latencies.sort((a, b) => a - b);
-    console.log(`Streamable HTTP tests passed: 100 calls, p50=${latencies[49].toFixed(1)}ms, p95=${latencies[94].toFixed(1)}ms, one service process (pid ${child.pid})`);
+    console.log(`Streamable HTTP tests passed: ${latencies.length} measured read calls, 120 fresh sessions, p50=${latencies[Math.floor(latencies.length * 0.5)].toFixed(1)}ms, p95=${latencies[Math.floor(latencies.length * 0.95)].toFixed(1)}ms, one service process (pid ${child.pid})`);
   } finally {
     child.kill('SIGTERM');
     const shutdownObserved = await Promise.race([
