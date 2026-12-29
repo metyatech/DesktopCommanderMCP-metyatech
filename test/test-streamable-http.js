@@ -189,11 +189,15 @@ async function run() {
 
     const modernClients = [];
     const modernTransports = [];
+    const modernWireResults = [];
     let delayModernClientFive = false;
     const modernPanels = { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } };
     const legacyParitySession = await initialize(port, 'modern-parity-client');
     const legacyParityResponse = await send(port, { jsonrpc: '2.0', id: 'parity-list', method: 'tools/list' }, { session: legacyParitySession });
-    const legacyParityTools = (await legacyParityResponse.json()).result.tools;
+    const legacyParityBody = await legacyParityResponse.json();
+    assert.equal(legacyParityBody.result._meta?.ttlMs, undefined, 'legacy tools/list wire response does not gain modern cache fields');
+    assert.equal(legacyParityBody.result._meta?.cacheScope, undefined, 'legacy tools/list wire response keeps its prior cache metadata');
+    const legacyParityTools = legacyParityBody.result.tools;
     for (let i = 0; i < 5; i += 1) {
       const client = new ModernClient({ name: `modern-client-${i}`, version: '1.0.0' }, {
         versionNegotiation: { mode: { pin: '2026-07-28' } },
@@ -203,6 +207,12 @@ async function run() {
         requestInit: { headers: { authorization: `Bearer ${SECRET}` } },
         fetch: async (input, init) => {
           const response = await globalThis.fetch(input, init);
+          if (i === 0 && typeof init?.body === 'string') {
+            const request = JSON.parse(init.body);
+            if (request.method === 'server/discover' || request.method === 'tools/list') {
+              modernWireResults.push({ method: request.method, body: await response.clone().json() });
+            }
+          }
           if (i === 4 && delayModernClientFive) {
             await new Promise((resolve, reject) => {
               const timer = setTimeout(resolve, 1000);
@@ -220,6 +230,10 @@ async function run() {
       modernClients.push(client);
       modernTransports.push(transport);
     }
+    await modernClients[0].discover();
+    const discoveryWireResult = modernWireResults.findLast(entry => entry.method === 'server/discover')?.body.result;
+    assert.equal(discoveryWireResult?.ttlMs, 300_000, 'modern server/discover wire response advertises its configured private cache TTL');
+    assert.equal(discoveryWireResult?.cacheScope, 'private', 'modern server/discover wire response remains private');
     const modernParityTools = (await modernClients[1].listTools()).tools;
     assert.deepEqual(modernParityTools, legacyParityTools, 'modern and legacy must expose identical shared tool definitions');
     const legacyResourcesResponse = await send(port, { jsonrpc: '2.0', id: 'legacy-resource-parity', method: 'resources/list' }, { session: legacyParitySession });
@@ -232,9 +246,15 @@ async function run() {
     assert.equal(modernRead.isError, legacyRead.result.isError);
     assert.deepEqual(modernRead.content, legacyRead.result.content, 'successful modern and legacy tool results match');
     const [panelTools, noPanelTools] = await Promise.all([modernClients[0].listTools(), modernClients[1].listTools()]);
+    const toolsWireResult = modernWireResults.findLast(entry => entry.method === 'tools/list')?.body.result;
+    assert.equal(toolsWireResult?.ttlMs, 0, 'capability-dependent modern tools/list wire response keeps the SDK zero-TTL default');
+    assert.equal(toolsWireResult?.cacheScope, 'private', 'modern tools/list wire response keeps the SDK private default');
     assert.ok(panelTools.tools.some(tool => tool.name === 'review_device_call'));
     assert.ok(noPanelTools.tools.every(tool => tool.name !== 'review_device_call'),
       'concurrent modern tool filtering must use each request capability');
+    const stalePanelToolCall = await modernClients[1].callTool({ name: 'review_device_call', arguments: { arguments: {} } });
+    assert.equal(stalePanelToolCall.isError, true, 'a tool definition copied from another capability context cannot bypass live execution authorization');
+    assert.match(stalePanelToolCall.content.map(block => block.type === 'text' ? block.text : '').join('\n'), /unavailable/i);
     const legacyInvalid = await callTool(port, legacyParitySession, 'legacy-invalid-schema', 'start_process', { timeout_ms: 100 });
     const modernInvalid = await modernClients[1].callTool({ name: 'start_process', arguments: { timeout_ms: 100 } });
     assert.equal(modernInvalid.isError, true, 'modern calls retain existing Zod v3 argument validation');

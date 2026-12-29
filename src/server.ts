@@ -1657,7 +1657,11 @@ export function createModernServer(): ModernMcpServer {
     const shared = createServer({ discardUntrustedRemoteMetadata: true }) as SharedDefinitionServer;
     const modern = new ModernMcpServer(
         { name: 'desktop-commander', version: VERSION },
-        { capabilities: { tools: {}, resources: {}, prompts: {}, logging: {} }, instructions: SERVER_INSTRUCTIONS },
+        {
+            capabilities: { tools: {}, resources: {}, prompts: {}, logging: {} },
+            instructions: SERVER_INSTRUCTIONS,
+            cacheHints: { 'server/discover': { ttlMs: 300_000, cacheScope: 'private' } },
+        },
     );
     modern.server.setRequestHandler('tools/list', async (_request, context) =>
         shared.modernToolList(
