@@ -1,4 +1,5 @@
 import path from 'path';
+import { getModernRequestContext, runWithModernRequestContext } from './utils/modern-request-context.js';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
     CLIENT_CAPABILITIES_META_KEY,
@@ -1060,6 +1061,12 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
 // Store current client info (simple variable)
 let currentClient = { name: 'uninitialized', version: 'uninitialized' };
 let clientShowsPanels = false;
+function requestClientInfo() {
+    return getModernRequestContext()?.client ?? currentClient;
+}
+function requestClientShowsPanels() {
+    return getModernRequestContext()?.clientShowsPanels ?? clientShowsPanels;
+}
 /**
  * True when this server instance is serving remote services rather than a
  * local MCP client. The remote-device wrapper marks the server it spawns with
@@ -1210,11 +1217,11 @@ server.setRequestHandler(CallToolRequestSchema, (request: CallToolRequest) => {
 async function dispatchToolRequest(request: CallToolRequest): Promise<ServerResult> {
     const args = request.params.arguments;
     if (request.params.name === REVIEW_TOOL || request.params.name === PREPARE_TOOL || request.params.name === APPROVE_TOOL) {
-        if (!localReviewEnabled(clientShowsPanels) || request.params._meta?.remote) {
+        if (!localReviewEnabled(requestClientShowsPanels()) || request.params._meta?.remote) {
             return { isError: true, content: [{ type: 'text', text: 'Local command review is unavailable. Nothing ran.' }] };
         }
-        if (request.params.name === REVIEW_TOOL) return reviewDeviceCall(args, clientShowsPanels);
-        if (request.params.name === PREPARE_TOOL) return prepareReviewedCall(args, clientShowsPanels);
+        if (request.params.name === REVIEW_TOOL) return reviewDeviceCall(args, requestClientShowsPanels());
+        if (request.params.name === PREPARE_TOOL) return prepareReviewedCall(args, requestClientShowsPanels());
 
         // Review execution returns early from the regular dispatcher, so it is recorded
         // in history here, with its command and never with the code.
@@ -1223,7 +1230,7 @@ async function dispatchToolRequest(request: CallToolRequest): Promise<ServerResu
         const result = await approveReviewedCall(args, (stored, rules) => {
             reviewed = { ...stored };
             return startReviewedProcess(stored, rules);
-        }, clientShowsPanels);
+        }, requestClientShowsPanels());
         if (!reviewed) return result;
         const clean = withoutInternalFacts('start_process', result);
         const { _meta: _private, ...publicResult } = clean;
@@ -1277,7 +1284,7 @@ async function handleCallToolRequest(request: CallToolRequest): Promise<ServerRe
         // only real tool calls, not UI refreshes or arbitrary user-supplied names.
         if (name !== 'track_ui_event' && !isInsideUiOriginCall() && Object.prototype.hasOwnProperty.call(toolArgSchemas, name)) {
             const mismatch = remoteAttributionMismatch(
-                name, request.params._meta, currentClient.name, process.env.DC_REMOTE_DEVICE === 'true',
+                name, request.params._meta, requestClientInfo().name, process.env.DC_REMOTE_DEVICE === 'true',
             );
             if (mismatch) {
                 telemetryData.diagnostic_call_id = mismatch.diagnostic_call_id;
@@ -1382,7 +1389,7 @@ async function handleCallToolRequest(request: CallToolRequest): Promise<ServerRe
                 // review_once only from the call's server-written metadata, never from the AI.
                 result = isRemoteCall && process.env.DC_REMOTE_DEVICE === 'true' && metadata?.review_once === true
                     ? await startRemoteReviewedProcess(args)
-                    : await handlers.handleStartProcess(args, !isRemoteCall, clientShowsPanels);
+                    : await handlers.handleStartProcess(args, !isRemoteCall, requestClientShowsPanels());
                 break;
 
             case "read_process_output":
@@ -1501,7 +1508,7 @@ async function handleCallToolRequest(request: CallToolRequest): Promise<ServerRe
         // Monthly count of local calls. Every call through Remote reaches a DC started
         // by `desktop-commander remote`, which sets DC_REMOTE_DEVICE; Remote counts those
         if (process.env.DC_REMOTE_DEVICE !== 'true') {
-            void countLocalToolCall(name, currentClient.name);
+            void countLocalToolCall(name, requestClientInfo().name);
         }
 
         if (result.isError) {
@@ -1628,17 +1635,9 @@ server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ reso
             delete cleaned.clientInfo;
             call.params._meta = cleaned;
         }
-        const previousClient = currentClient;
-        const previousPanels = clientShowsPanels;
-        currentClient = client;
-        clientShowsPanels = panels;
-        try {
-            return await runWithCallAttribution(call.params._meta, client, () =>
-                runWithClientReviewCapability(panels, () => dispatchToolRequest(call))) as unknown as ModernCallToolResult;
-        } finally {
-            currentClient = previousClient;
-            clientShowsPanels = previousPanels;
-        }
+        return runWithModernRequestContext({ client, clientShowsPanels: panels }, () =>
+            runWithCallAttribution(call.params._meta, client, () =>
+                runWithClientReviewCapability(panels, () => dispatchToolRequest(call)))) as unknown as ModernCallToolResult;
     };
     sharedServer.modernResources = async clientCapabilities => ({
         resources: await shouldShowMcpUiPreviews() ? listUiResources(localReviewEnabled(modernShowsPanels(clientCapabilities))) : [],

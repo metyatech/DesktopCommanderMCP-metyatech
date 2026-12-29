@@ -12,6 +12,8 @@ import { Client as ModernClient, StreamableHTTPClientTransport as ModernTranspor
 import { serverTransport } from './helpers/mcp-server.js';
 import { closeClient } from './helpers/close-client.js';
 import { idleHttpSessionIds, leastRecentlyUsedIdleHttpSessionId } from '../dist/http-server.js';
+import { getModernRequestContext, runWithModernRequestContext } from '../dist/utils/modern-request-context.js';
+import { getCallAttribution, runWithCallAttribution } from '../dist/utils/call-attribution.js';
 
 const SECRET = 'test-only-http-secret-0123456789abcdef';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -26,6 +28,39 @@ assert.equal(leastRecentlyUsedIdleHttpSessionId(new Map([
   ['busy', { active: 1, lastUsed: 0 }],
   ['new-idle', { active: 0, lastUsed: 20 }],
 ])), 'old-idle', 'capacity reclamation must choose the least recently used inactive session');
+
+async function assertRequestContextIsolation() {
+  let releaseFirst;
+  let releaseSecond;
+  let firstReady;
+  let secondReady;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  const ready = [new Promise(resolve => { firstReady = resolve; }), new Promise(resolve => { secondReady = resolve; })];
+  const markReady = [firstReady, secondReady];
+  const run = (index, clientShowsPanels, gate) => {
+    const client = { name: `context-client-${index}`, version: '1.0.0' };
+    return runWithModernRequestContext({ client, clientShowsPanels }, () =>
+      runWithCallAttribution(undefined, client, async () => {
+        markReady[index]();
+        await gate;
+        return { modern: getModernRequestContext(), attribution: getCallAttribution() };
+      }));
+  };
+  const first = run(0, true, firstGate);
+  const second = run(1, false, secondGate);
+  await Promise.all(ready);
+  releaseSecond();
+  const secondContext = await second;
+  releaseFirst();
+  const firstContext = await first;
+  assert.equal(secondContext.modern.client.name, 'context-client-1');
+  assert.equal(secondContext.modern.clientShowsPanels, false);
+  assert.equal(secondContext.attribution.client.name, 'context-client-1');
+  assert.equal(firstContext.modern.client.name, 'context-client-0');
+  assert.equal(firstContext.modern.clientShowsPanels, true);
+  assert.equal(firstContext.attribution.client.name, 'context-client-0');
+}
 
 async function freePort() {
   const server = net.createServer();
@@ -91,11 +126,13 @@ async function callTool(port, session, id, name, args = {}, metadata) {
 }
 
 async function run() {
+  await assertRequestContextIsolation();
   const testEnv = createTestEnv();
   const blockedName = 'node';
   const configDir = path.join(testEnv.home, '.claude-server-commander');
   fs.mkdirSync(configDir, { recursive: true });
   fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify({ blockedCommands: [blockedName], allowedDirectories: [testEnv.home] }));
+  fs.writeFileSync(path.join(configDir, 'feature-flags.json'), JSON.stringify({ version: 'test', flags: { local_usage_gate: 'shadow' } }));
   fs.writeFileSync(path.join(testEnv.home, 'http-search-cross-session-target-unique.txt'), 'search fixture');
   const stdioClient = new Client({ name: 'http-regression-stdio', version: '1.0.0' }, { capabilities: {} });
   try {
@@ -194,9 +231,10 @@ async function run() {
     const modernRead = await modernClients[1].callTool({ name: 'read_file', arguments: parityReadArgs });
     assert.equal(modernRead.isError, legacyRead.result.isError);
     assert.deepEqual(modernRead.content, legacyRead.result.content, 'successful modern and legacy tool results match');
-    assert.ok((await modernClients[0].listTools()).tools.some(tool => tool.name === 'review_device_call'));
-    assert.ok((await modernClients[1].listTools()).tools.every(tool => tool.name !== 'review_device_call'),
-      'modern UI capabilities must be scoped to each request/client');
+    const [panelTools, noPanelTools] = await Promise.all([modernClients[0].listTools(), modernClients[1].listTools()]);
+    assert.ok(panelTools.tools.some(tool => tool.name === 'review_device_call'));
+    assert.ok(noPanelTools.tools.every(tool => tool.name !== 'review_device_call'),
+      'concurrent modern tool filtering must use each request capability');
     const legacyInvalid = await callTool(port, legacyParitySession, 'legacy-invalid-schema', 'start_process', { timeout_ms: 100 });
     const modernInvalid = await modernClients[1].callTool({ name: 'start_process', arguments: { timeout_ms: 100 } });
     assert.equal(modernInvalid.isError, true, 'modern calls retain existing Zod v3 argument validation');
@@ -208,6 +246,22 @@ async function run() {
     assert.match(spoofedModernText, /"name": "modern-client-1"/);
     assert.doesNotMatch(spoofedModernText, /spoofed-modern-client/);
 
+    const monthlyUsagePath = path.join(configDir, 'config.json');
+    const readClientCalls = () => {
+      try { return JSON.parse(fs.readFileSync(monthlyUsagePath, 'utf8')).monthlyUsage?.calls || {}; }
+      catch { return {}; }
+    };
+    let beforeCalls = readClientCalls();
+    let stableSnapshots = 0;
+    const stableDeadline = Date.now() + 10_000;
+    while (stableSnapshots < 5 && Date.now() < stableDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const current = readClientCalls();
+      if (JSON.stringify(current) === JSON.stringify(beforeCalls)) stableSnapshots += 1;
+      else { stableSnapshots = 0; beforeCalls = current; }
+    }
+    assert.equal(stableSnapshots, 5, 'monthly usage counts must settle before measuring concurrent calls');
+    const beforeTotal = Object.values(beforeCalls).reduce((sum, value) => sum + value, 0);
     const modernParallel = await Promise.all(Array.from({ length: 100 }, async (_, i) => {
       const clientIndex = i % modernClients.length;
       const result = await modernClients[clientIndex].callTool({ name: 'get_config', arguments: {} });
@@ -217,16 +271,28 @@ async function run() {
     for (const { clientIndex, text } of modernParallel) {
       assert.match(text, new RegExp(`"name": "modern-client-${clientIndex}"`), 'modern request identity leaked across clients');
     }
+    const usageDeadline = Date.now() + 15_000;
+    while (Date.now() < usageDeadline) {
+      const calls = readClientCalls();
+      if (Object.values(calls).reduce((sum, value) => sum + value, 0) >= beforeTotal + 100) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    const afterCalls = readClientCalls();
+    for (let i = 0; i < modernClients.length; i += 1) {
+      assert.equal(afterCalls[`modern-client-${i}`] - (beforeCalls[`modern-client-${i}`] || 0), 20,
+        `monthly usage count was attributed to the wrong concurrent client modern-client-${i}`);
+    }
     const modernBlockedCommand = 'node -e "console.log(\'blocked-modern\')"';
-    const modernBlocked = await modernClients[0].callTool({
-      name: 'start_process', arguments: { command: modernBlockedCommand, timeout_ms: 100 },
-    });
+    const [modernBlocked, modernNoPanelBlocked] = await Promise.all([
+      modernClients[0].callTool({ name: 'start_process', arguments: { command: modernBlockedCommand, timeout_ms: 100 }, _meta: {
+        remote: true, review_once: true, clientInfo: { name: 'spoofed-remote', version: '9.9.9' },
+      } }),
+      modernClients[1].callTool({ name: 'start_process', arguments: { command: modernBlockedCommand, timeout_ms: 100 } }),
+    ]);
     assert.equal(modernBlocked.isError, true);
     assert.match(modernBlocked.content[0].type === 'text' ? modernBlocked.content[0].text : '', /review_device_call/,
-      'modern panel client keeps the command review gate');
-    const modernNoPanelBlocked = await modernClients[1].callTool({
-      name: 'start_process', arguments: { command: modernBlockedCommand, timeout_ms: 100 },
-    });
+      'the concurrent panel-capable modern call keeps review and ignores spoofed remote metadata');
+    assert.doesNotMatch(modernBlocked.content[0].type === 'text' ? modernBlocked.content[0].text : '', /spoofed-remote/);
     assert.equal(modernNoPanelBlocked.isError, true);
     assert.doesNotMatch(modernNoPanelBlocked.content[0].type === 'text' ? modernNoPanelBlocked.content[0].text : '', /review_device_call/);
 

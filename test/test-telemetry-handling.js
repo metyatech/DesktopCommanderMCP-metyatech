@@ -5,7 +5,9 @@ import {
   isTelemetryDisabledValue,
   normalizeTelemetryEnabledValue,
 } from '../dist/config-manager.js';
-import { isInsideUiOriginCall, runInUiOriginCallContext } from '../dist/utils/capture.js';
+import { buildEventProperties, isInsideUiOriginCall, runInUiOriginCallContext } from '../dist/utils/capture.js';
+import { getCallAttribution, runWithCallAttribution } from '../dist/utils/call-attribution.js';
+import { getModernRequestContext, runWithModernRequestContext } from '../dist/utils/modern-request-context.js';
 import { setConfigValue } from '../dist/tools/config.js';
 import { runIfMain } from './helpers/run-if-main.js';
 
@@ -162,6 +164,34 @@ async function testUiOriginCallContext() {
   console.log('ok: UI-origin call context');
 }
 
+async function testConcurrentModernTelemetryAttribution() {
+  let releaseFirst;
+  let releaseSecond;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  const run = (name, panels, gate) => {
+    const client = { name, version: '1.0.0' };
+    return runWithModernRequestContext({ client, clientShowsPanels: panels }, () =>
+      runWithCallAttribution(undefined, client, async () => {
+        await gate;
+        const event = await buildEventProperties();
+        return { event, context: getModernRequestContext(), attribution: getCallAttribution() };
+      }));
+  };
+  const first = run('telemetry-modern-panel-client', true, firstGate);
+  const second = run('telemetry-modern-no-panel-client', false, secondGate);
+  releaseSecond();
+  const secondResult = await second;
+  releaseFirst();
+  const firstResult = await first;
+  assert.strictEqual(secondResult.event.client_name, 'telemetry-modern-no-panel-client');
+  assert.strictEqual(secondResult.attribution.client.name, 'telemetry-modern-no-panel-client');
+  assert.strictEqual(secondResult.context.clientShowsPanels, false);
+  assert.strictEqual(firstResult.event.client_name, 'telemetry-modern-panel-client');
+  assert.strictEqual(firstResult.attribution.client.name, 'telemetry-modern-panel-client');
+  assert.strictEqual(firstResult.context.clientShowsPanels, true);
+}
+
 export default async function runTests() {
   const originalConfig = await configManager.getConfig();
 
@@ -174,6 +204,7 @@ export default async function runTests() {
     await testCapturePathRespectsBooleanFalse();
     await testCapturePathAllowsTrueValues();
     await testUiOriginCallContext();
+    await testConcurrentModernTelemetryAttribution();
 
     console.log('\nTelemetry handling tests passed.');
     return true;
