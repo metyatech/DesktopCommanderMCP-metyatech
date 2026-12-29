@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { createTestEnv } from './helpers/test-env.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { Client as ModernClient, StreamableHTTPClientTransport as ModernTransport } from '@modelcontextprotocol/client';
 import { serverTransport } from './helpers/mcp-server.js';
 import { closeClient } from './helpers/close-client.js';
 import { idleHttpSessionIds, leastRecentlyUsedIdleHttpSessionId } from '../dist/http-server.js';
@@ -137,6 +138,131 @@ async function run() {
     assert.equal((await send(port, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, { token: 'wrong' })).status, 401);
     assert.equal(await sendWithHost(port, 'attacker.example', undefined), 403);
     assert.equal((await send(port, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, { origin: 'https://attacker.example' })).status, 403);
+    const malformedModernEnvelope = await send(port, {
+      jsonrpc: '2.0', id: 'malformed-modern', method: 'initialize', params: {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+      },
+    });
+    const malformedModernBody = await malformedModernEnvelope.json();
+    assert.equal(malformedModernEnvelope.status, 200);
+    assert.ok(malformedModernBody.error, 'malformed modern envelope must stay on the modern rejection path');
+    assert.equal(malformedModernBody.result, undefined, 'malformed modern envelopes must never receive the legacy initialize result');
+    const oversized = await send(port, { jsonrpc: '2.0', id: 'oversized', method: 'tools/list', params: { padding: 'x'.repeat(4 * 1024 * 1024) } });
+    assert.equal(oversized.status, 413, 'modern and legacy requests share the configured body limit');
+
+    const modernClients = [];
+    const modernTransports = [];
+    let delayModernClientFive = false;
+    const modernPanels = { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } };
+    const legacyParitySession = await initialize(port, 'modern-parity-client');
+    const legacyParityResponse = await send(port, { jsonrpc: '2.0', id: 'parity-list', method: 'tools/list' }, { session: legacyParitySession });
+    const legacyParityTools = (await legacyParityResponse.json()).result.tools;
+    for (let i = 0; i < 5; i += 1) {
+      const client = new ModernClient({ name: `modern-client-${i}`, version: '1.0.0' }, {
+        versionNegotiation: { mode: { pin: '2026-07-28' } },
+        capabilities: i === 0 ? modernPanels : {},
+      });
+      const transport = new ModernTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${SECRET}` } },
+        fetch: async (input, init) => {
+          const response = await globalThis.fetch(input, init);
+          if (i === 4 && delayModernClientFive) {
+            await new Promise((resolve, reject) => {
+              const timer = setTimeout(resolve, 1000);
+              init?.signal?.addEventListener('abort', () => {
+                clearTimeout(timer);
+                reject(new DOMException('Request aborted', 'AbortError'));
+              }, { once: true });
+            });
+          }
+          return response;
+        },
+      });
+      await client.connect(transport);
+      assert.equal(client.getProtocolEra(), 'modern', 'official client must connect without initialize');
+      modernClients.push(client);
+      modernTransports.push(transport);
+    }
+    const modernParityTools = (await modernClients[1].listTools()).tools;
+    assert.deepEqual(modernParityTools, legacyParityTools, 'modern and legacy must expose identical shared tool definitions');
+    const legacyResourcesResponse = await send(port, { jsonrpc: '2.0', id: 'legacy-resource-parity', method: 'resources/list' }, { session: legacyParitySession });
+    assert.deepEqual((await modernClients[1].listResources()).resources, (await legacyResourcesResponse.json()).result.resources);
+    const legacyPromptsResponse = await send(port, { jsonrpc: '2.0', id: 'legacy-prompt-parity', method: 'prompts/list' }, { session: legacyParitySession });
+    assert.deepEqual((await modernClients[1].listPrompts()).prompts, (await legacyPromptsResponse.json()).result.prompts);
+    const parityReadArgs = { path: path.join(testEnv.home, 'http-search-cross-session-target-unique.txt') };
+    const legacyRead = await callTool(port, legacyParitySession, 'legacy-result-parity', 'read_file', parityReadArgs);
+    const modernRead = await modernClients[1].callTool({ name: 'read_file', arguments: parityReadArgs });
+    assert.equal(modernRead.isError, legacyRead.result.isError);
+    assert.deepEqual(modernRead.content, legacyRead.result.content, 'successful modern and legacy tool results match');
+    assert.ok((await modernClients[0].listTools()).tools.some(tool => tool.name === 'review_device_call'));
+    assert.ok((await modernClients[1].listTools()).tools.every(tool => tool.name !== 'review_device_call'),
+      'modern UI capabilities must be scoped to each request/client');
+    const legacyInvalid = await callTool(port, legacyParitySession, 'legacy-invalid-schema', 'start_process', { timeout_ms: 100 });
+    const modernInvalid = await modernClients[1].callTool({ name: 'start_process', arguments: { timeout_ms: 100 } });
+    assert.equal(modernInvalid.isError, true, 'modern calls retain existing Zod v3 argument validation');
+    assert.deepEqual(modernInvalid.content, legacyInvalid.result.content, 'modern and legacy tool validation errors match');
+    const spoofedModern = await modernClients[1].callTool({ name: 'get_config', arguments: {}, _meta: {
+      clientInfo: { name: 'spoofed-modern-client', version: '9.9.9' }, remote: true, review_once: true,
+    } });
+    const spoofedModernText = spoofedModern.content.map(block => block.type === 'text' ? block.text : '').join('\n');
+    assert.match(spoofedModernText, /"name": "modern-client-1"/);
+    assert.doesNotMatch(spoofedModernText, /spoofed-modern-client/);
+
+    const modernParallel = await Promise.all(Array.from({ length: 100 }, async (_, i) => {
+      const clientIndex = i % modernClients.length;
+      const result = await modernClients[clientIndex].callTool({ name: 'get_config', arguments: {} });
+      assert.equal(result.isError, undefined, `modern call ${i} failed: ${JSON.stringify(result)}`);
+      return { clientIndex, text: result.content.map(block => block.type === 'text' ? block.text : '').join('\n') };
+    }));
+    for (const { clientIndex, text } of modernParallel) {
+      assert.match(text, new RegExp(`"name": "modern-client-${clientIndex}"`), 'modern request identity leaked across clients');
+    }
+    const modernBlockedCommand = 'node -e "console.log(\'blocked-modern\')"';
+    const modernBlocked = await modernClients[0].callTool({
+      name: 'start_process', arguments: { command: modernBlockedCommand, timeout_ms: 100 },
+    });
+    assert.equal(modernBlocked.isError, true);
+    assert.match(modernBlocked.content[0].type === 'text' ? modernBlocked.content[0].text : '', /review_device_call/,
+      'modern panel client keeps the command review gate');
+    const modernNoPanelBlocked = await modernClients[1].callTool({
+      name: 'start_process', arguments: { command: modernBlockedCommand, timeout_ms: 100 },
+    });
+    assert.equal(modernNoPanelBlocked.isError, true);
+    assert.doesNotMatch(modernNoPanelBlocked.content[0].type === 'text' ? modernNoPanelBlocked.content[0].text : '', /review_device_call/);
+
+    const modernSearch = await modernClients[2].callTool({ name: 'start_search', arguments: {
+      path: testEnv.home, pattern: 'http-search-cross-session-target-unique', searchType: 'files', timeout_ms: 10_000,
+    } });
+    assert.equal(modernSearch.isError, undefined, JSON.stringify(modernSearch));
+    const modernSearchText = modernSearch.content.map(block => block.type === 'text' ? block.text : '').join('\n');
+    const modernSearchId = modernSearch.structuredContent?.sessionId || /session:\s*(\S+)/i.exec(modernSearchText)?.[1];
+    assert.ok(modernSearchId, `modern start_search returns the shared search session id: ${JSON.stringify(modernSearch)}`);
+    const modernContinuedSearch = await modernClients[3].callTool({ name: 'get_more_search_results', arguments: {
+      sessionId: modernSearchId, offset: 0, length: 10,
+    } });
+    assert.match(modernContinuedSearch.content.map(block => block.type === 'text' ? block.text : '').join('\n'), /http-search-cross-session-target-unique\.txt/);
+
+    const modernProcess = await modernClients[4].callTool({ name: 'start_process', arguments: {
+      command: process.platform === 'win32' ? 'Start-Sleep -Seconds 1; Write-Output MODERN_PROCESS_DONE' : 'sleep 1; printf MODERN_PROCESS_DONE',
+      timeout_ms: 100,
+    } });
+    assert.equal(modernProcess.isError, undefined, JSON.stringify(modernProcess));
+    const modernProcessText = modernProcess.content.map(block => block.type === 'text' ? block.text : '').join('\n');
+    const modernProcessId = modernProcess.structuredContent?.pid || /PID[: ]+(\d+)/i.exec(modernProcessText)?.[1]
+      || /process(?:\s+)?id[: ]+(\d+)/i.exec(modernProcessText)?.[1];
+    assert.ok(modernProcessId, 'modern start_process returns a process id');
+    await new Promise(resolve => setTimeout(resolve, 1300));
+    const modernProcessOutput = await modernClients[2].callTool({ name: 'read_process_output', arguments: {
+      pid: Number(modernProcessId), timeout_ms: 1000,
+    } });
+    assert.match(modernProcessOutput.content.map(block => block.type === 'text' ? block.text : '').join('\n'), /MODERN_PROCESS_DONE/);
+    delayModernClientFive = true;
+    const cancelledCall = modernClients[4].callTool({ name: 'get_config', arguments: {} });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await modernClients[4].close();
+    await assert.rejects(cancelledCall, /abort|cancel|closed/i, 'closing a modern client cancels its pending request stream');
+    await Promise.all(modernClients.map(client => client.close().catch(() => {})));
+    await Promise.all(modernTransports.map(transport => transport.close().catch(() => {})));
 
     const sessions = await Promise.all(Array.from({ length: 5 }, (_, i) => initialize(port, `http-client-${i}`, i === 0)));
     const stateless = await send(port, { jsonrpc: '2.0', id: 'stateless-list', method: 'tools/list' });

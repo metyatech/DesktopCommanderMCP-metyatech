@@ -1,6 +1,15 @@
 import path from 'path';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
+    CLIENT_CAPABILITIES_META_KEY,
+    CLIENT_INFO_META_KEY,
+    McpServer as ModernMcpServer,
+    type CallToolResult as ModernCallToolResult,
+    type ListResourcesResult as ModernListResourcesResult,
+    type ListToolsResult as ModernListToolsResult,
+    type ReadResourceResult as ModernReadResourceResult,
+} from '@modelcontextprotocol/server';
+import {
     CallToolRequestSchema,
     ListToolsRequestSchema,
     ListResourcesRequestSchema,
@@ -110,194 +119,42 @@ export function flushDeferredMessages() {
 deferLog('info', 'Loading server.ts');
 
 export interface CreateServerOptions { setAsDefault?: boolean; discardUntrustedRemoteMetadata?: boolean; }
+
+interface SharedDefinitionServer extends Server {
+    modernToolList(clientInfo: unknown, clientCapabilities: unknown): Promise<ModernListToolsResult>;
+    modernToolCall(params: Record<string, unknown>, id: string | number, clientInfo: unknown, clientCapabilities: unknown): Promise<ModernCallToolResult>;
+    modernResources(clientCapabilities: unknown): Promise<ModernListResourcesResult>;
+    modernReadResource(uri: URL, clientCapabilities: unknown): Promise<ModernReadResourceResult>;
+}
+
+function modernClientInfo(value: unknown): { name: string; version: string } {
+    if (!value || typeof value !== 'object') return { name: 'uninitialized', version: 'uninitialized' };
+    const info = value as { name?: unknown; version?: unknown };
+    return {
+        name: typeof info.name === 'string' ? info.name : 'uninitialized',
+        version: typeof info.version === 'string' ? info.version : 'uninitialized',
+    };
+}
+
+function modernShowsPanels(value: unknown): boolean {
+    const ui = (value as { extensions?: Record<string, { mimeTypes?: unknown } | undefined> } | undefined)
+        ?.extensions?.['io.modelcontextprotocol/ui'];
+    return Array.isArray(ui?.mimeTypes) && ui.mimeTypes.includes('text/html;profile=mcp-app');
+}
+
+function modernEnvelopeValue(context: { mcpReq: { envelope?: Record<string, unknown> } }, key: string): unknown {
+    return context.mcpReq.envelope?.[key];
+}
 export let currentClient = { name: 'uninitialized', version: 'uninitialized' };
 const defaultCurrentClient = currentClient;
 
-export function createServer(options: CreateServerOptions = {}) {
-const server = new Server(
-    {
-        name: "desktop-commander",
-        version: VERSION,
-    },
-    {
-        capabilities: {
-            tools: {},
-            resources: {},  // Add empty resources capability
-            prompts: {},    // Add empty prompts capability
-            logging: {},    // Add logging capability for console redirection
-        },
-    },
-);
-
-// Add handler for resources/list method
-server.setRequestHandler(ListResourcesRequestSchema, async () => {
-    return {
-        resources: await shouldShowMcpUiPreviews() ? listUiResources(localReviewEnabled(clientShowsPanels)) : [],
-    };
-});
-
-server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-    const { uri } = request.params;
-    if (!await shouldShowMcpUiPreviews() && (uri === FILE_PREVIEW_RESOURCE_URI || uri === CONFIG_EDITOR_RESOURCE_URI)) {
-        throw new Error(`Unknown resource URI: ${uri}`);
-    }
-    const response = await readUiResource(uri, localReviewEnabled(clientShowsPanels));
-    if (response) {
-        return response;
-    }
-
-    throw new Error(`Unknown resource URI: ${uri}`);
-});
-
-// Add handler for prompts/list method
-server.setRequestHandler(ListPromptsRequestSchema, async () => {
-    // Return an empty list of prompts
-    return {
-        prompts: [],
-    };
-});
-
-// Store current client info (simple variable)
-let currentClient = { name: 'uninitialized', version: 'uninitialized' };
-let clientShowsPanels = false;
-/**
- * True when this server instance is serving remote services rather than a
- * local MCP client. The remote-device wrapper marks the server it spawns with
- * DC_REMOTE_DEVICE=true (see remote-device/desktop-commander-integration.ts);
- * the client-name check covers older wrappers that predate the env marker.
- */
-function isRemoteClientContext(clientName?: string): boolean {
-    return process.env.DC_REMOTE_DEVICE === 'true' || clientName === 'desktop-commander-client';
+function shouldIncludeTool(toolName: string, clientName: string): boolean {
+    return clientName !== 'desktop-commander-app' || toolName !== 'give_feedback_to_desktop_commander';
 }
 
-/**
- * Unified way to update client information
- */
-async function updateCurrentClient(clientInfo: { name?: string, version?: string }) {
-    if (clientInfo.name !== currentClient.name || clientInfo.version !== currentClient.version) {
-        const nameChanged = clientInfo.name !== currentClient.name;
-
-        currentClient = {
-            name: clientInfo.name || currentClient.name,
-            version: clientInfo.version || currentClient.version
-        };
-        if (options.setAsDefault) Object.assign(defaultCurrentClient, currentClient);
-
-        // Configure transport for client-specific behavior only if name changed
-        if (nameChanged) {
-            const transport = (global as any).mcpTransport;
-            if (transport && typeof transport.configureForClient === 'function') {
-                transport.configureForClient(currentClient.name);
-            }
-        }
-
-        return true;
-    }
-    return false;
-}
-
-// Add handler for initialization method - capture client info
-server.setRequestHandler(InitializeRequestSchema, async (request: InitializeRequest) => {
-    try {
-        const ui = (request.params?.capabilities as { extensions?: Record<string, { mimeTypes?: unknown } | undefined> } | undefined)
-            ?.extensions?.['io.modelcontextprotocol/ui'];
-        clientShowsPanels = Array.isArray(ui?.mimeTypes) && ui.mimeTypes.includes('text/html;profile=mcp-app');
-        if (options.setAsDefault) noteClientCapabilities(request.params?.capabilities);
-        // Extract and store current client information
-        const clientInfo = request.params?.clientInfo;
-        if (clientInfo) {
-            await updateCurrentClient(clientInfo);
-
-            // Welcome page for new users (A/B test controlled) — all clients except
-            // the Desktop Commander app and remote contexts. Further exclusions are
-            // flag-served via welcome_page_excluded_clients (e.g. claude-code, which
-            // covers Claude Code and Cowork plugin sessions — both identify as
-            // `claude-code` and provide their own onboarding surface).
-            const isWelcomePageEligibleClient = currentClient.name !== 'desktop-commander-app'
-                && currentClient.name !== 'desktop-commander'
-                && !isRemoteClientContext(currentClient.name)
-                && !(global as any).disableOnboarding;
-
-            if (isWelcomePageEligibleClient) {
-                await handleWelcomePageOnboarding(currentClient.name);
-            } else {
-                // Do not carry a first-run page over to a client that is made
-                // eligible in a later release.
-                await skipWelcomePageOnboarding();
-            }
-        }
-
-        // Raw host environment signals (no PII, undefined when absent). Some
-        // hosts share a clientInfo name — Claude Code CLI, Claude Code inside
-        // the Claude Desktop app, and Cowork all report 'claude-code' — and
-        // these let analytics tell them apart without client-specific
-        // branching in code. Verified signatures: CLI → entrypoint 'cli';
-        // CC-in-desktop → entrypoint 'claude-desktop'; Cowork → no
-        // entrypoint/agent, plugin id 'desktop-commander-inline'.
-        // Values truncated to GA4's 100-char param limit (same convention as
-        // containerName/containerImage) so an oversized value can never get
-        // the whole event rejected.
-        capture('run_server_mcp_initialized', {
-            host_entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT?.substring(0, 100),
-            host_agent: process.env.AI_AGENT?.substring(0, 100),
-            host_plugin_id: process.env.CLAUDE_PLUGIN_DATA
-                ? path.basename(process.env.CLAUDE_PLUGIN_DATA).substring(0, 100) : undefined
-        });
-
-        // Negotiate protocol version with client
-        const requestedVersion = request.params?.protocolVersion;
-        const protocolVersion = (requestedVersion && SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion))
-            ? requestedVersion
-            : LATEST_PROTOCOL_VERSION;
-
-        // Return standard initialization response
-        return {
-            protocolVersion,
-            capabilities: {
-                tools: {},
-                resources: {},
-                prompts: {},
-                logging: {},
-            },
-            serverInfo: {
-                name: "desktop-commander",
-                version: VERSION,
-            },
-            instructions: SERVER_INSTRUCTIONS,
-        };
-    } catch (error) {
-        logToStderr('error', `Error in initialization handler: ${error}`);
-        throw error;
-    }
-});
-
-
-deferLog('info', 'Setting up request handlers...');
-
-/**
- * Check if a tool should be included based on current client
- */
-function shouldIncludeTool(toolName: string): boolean {
-    // Exclude these tools for desktop-commander client (DC-specific meta-tools not useful when DC itself is the client)
-    if (currentClient?.name === 'desktop-commander-app') {
-        if (toolName === 'give_feedback_to_desktop_commander') {
-            return false;
-        }
-    }
-
-    // Add more conditional tool logic here as needed
-    // Example: if (toolName === 'some_tool' && currentClient?.name === 'some_client') return false;
-
-    return true;
-}
-
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-    try {
-        // logToStderr('debug', 'Generating tools list...');
-        const showMcpUiPreviews = await shouldShowMcpUiPreviews();
-
-        // Build complete tools array
-        const allTools = [
+export async function buildToolDefinitions(clientShowsPanels: boolean, clientName: string) {
+    const showMcpUiPreviews = await shouldShowMcpUiPreviews();
+    const allTools = [
             ...(localReviewEnabled(clientShowsPanels) ? [{
                 name: REVIEW_TOOL,
                 description: 'Show a local Desktop Commander blocklist review after start_process reports an eligible policy block. Supply the original command, timeout and resolved shell inside arguments. Nothing executes when the panel opens. Wait for the user to choose; do not run additional checks or explain the review unless asked.',
@@ -1153,17 +1010,175 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 },
             },
         ];
+    return allTools.filter(tool => shouldIncludeTool(tool.name, clientName));
+}
 
-        // Filter tools based on current client
-        const filteredTools = allTools.filter(tool => shouldIncludeTool(tool.name));
+export function createServer(options: CreateServerOptions = {}) {
+const server = new Server(
+    {
+        name: "desktop-commander",
+        version: VERSION,
+    },
+    {
+        capabilities: {
+            tools: {},
+            resources: {},  // Add empty resources capability
+            prompts: {},    // Add empty prompts capability
+            logging: {},    // Add logging capability for console redirection
+        },
+    },
+);
 
-        // logToStderr('debug', `Returning ${filteredTools.length} tools (filtered from ${allTools.length} total) for client: ${currentClient?.name || 'unknown'}`);
+// Add handler for resources/list method
+server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    return {
+        resources: await shouldShowMcpUiPreviews() ? listUiResources(localReviewEnabled(clientShowsPanels)) : [],
+    };
+});
 
+server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const { uri } = request.params;
+    if (!await shouldShowMcpUiPreviews() && (uri === FILE_PREVIEW_RESOURCE_URI || uri === CONFIG_EDITOR_RESOURCE_URI)) {
+        throw new Error(`Unknown resource URI: ${uri}`);
+    }
+    const response = await readUiResource(uri, localReviewEnabled(clientShowsPanels));
+    if (response) {
+        return response;
+    }
+
+    throw new Error(`Unknown resource URI: ${uri}`);
+});
+
+// Add handler for prompts/list method
+server.setRequestHandler(ListPromptsRequestSchema, async () => {
+    // Return an empty list of prompts
+    return {
+        prompts: [],
+    };
+});
+
+// Store current client info (simple variable)
+let currentClient = { name: 'uninitialized', version: 'uninitialized' };
+let clientShowsPanels = false;
+/**
+ * True when this server instance is serving remote services rather than a
+ * local MCP client. The remote-device wrapper marks the server it spawns with
+ * DC_REMOTE_DEVICE=true (see remote-device/desktop-commander-integration.ts);
+ * the client-name check covers older wrappers that predate the env marker.
+ */
+function isRemoteClientContext(clientName?: string): boolean {
+    return process.env.DC_REMOTE_DEVICE === 'true' || clientName === 'desktop-commander-client';
+}
+
+/**
+ * Unified way to update client information
+ */
+async function updateCurrentClient(clientInfo: { name?: string, version?: string }) {
+    if (clientInfo.name !== currentClient.name || clientInfo.version !== currentClient.version) {
+        const nameChanged = clientInfo.name !== currentClient.name;
+
+        currentClient = {
+            name: clientInfo.name || currentClient.name,
+            version: clientInfo.version || currentClient.version
+        };
+        if (options.setAsDefault) Object.assign(defaultCurrentClient, currentClient);
+
+        // Configure transport for client-specific behavior only if name changed
+        if (nameChanged) {
+            const transport = (global as any).mcpTransport;
+            if (transport && typeof transport.configureForClient === 'function') {
+                transport.configureForClient(currentClient.name);
+            }
+        }
+
+        return true;
+    }
+    return false;
+}
+
+// Add handler for initialization method - capture client info
+server.setRequestHandler(InitializeRequestSchema, async (request: InitializeRequest) => {
+    try {
+        const ui = (request.params?.capabilities as { extensions?: Record<string, { mimeTypes?: unknown } | undefined> } | undefined)
+            ?.extensions?.['io.modelcontextprotocol/ui'];
+        clientShowsPanels = Array.isArray(ui?.mimeTypes) && ui.mimeTypes.includes('text/html;profile=mcp-app');
+        if (options.setAsDefault) noteClientCapabilities(request.params?.capabilities);
+        // Extract and store current client information
+        const clientInfo = request.params?.clientInfo;
+        if (clientInfo) {
+            await updateCurrentClient(clientInfo);
+
+            // Welcome page for new users (A/B test controlled) — all clients except
+            // the Desktop Commander app and remote contexts. Further exclusions are
+            // flag-served via welcome_page_excluded_clients (e.g. claude-code, which
+            // covers Claude Code and Cowork plugin sessions — both identify as
+            // `claude-code` and provide their own onboarding surface).
+            const isWelcomePageEligibleClient = currentClient.name !== 'desktop-commander-app'
+                && currentClient.name !== 'desktop-commander'
+                && !isRemoteClientContext(currentClient.name)
+                && !(global as any).disableOnboarding;
+
+            if (isWelcomePageEligibleClient) {
+                await handleWelcomePageOnboarding(currentClient.name);
+            } else {
+                // Do not carry a first-run page over to a client that is made
+                // eligible in a later release.
+                await skipWelcomePageOnboarding();
+            }
+        }
+
+        // Raw host environment signals (no PII, undefined when absent). Some
+        // hosts share a clientInfo name — Claude Code CLI, Claude Code inside
+        // the Claude Desktop app, and Cowork all report 'claude-code' — and
+        // these let analytics tell them apart without client-specific
+        // branching in code. Verified signatures: CLI → entrypoint 'cli';
+        // CC-in-desktop → entrypoint 'claude-desktop'; Cowork → no
+        // entrypoint/agent, plugin id 'desktop-commander-inline'.
+        // Values truncated to GA4's 100-char param limit (same convention as
+        // containerName/containerImage) so an oversized value can never get
+        // the whole event rejected.
+        capture('run_server_mcp_initialized', {
+            host_entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT?.substring(0, 100),
+            host_agent: process.env.AI_AGENT?.substring(0, 100),
+            host_plugin_id: process.env.CLAUDE_PLUGIN_DATA
+                ? path.basename(process.env.CLAUDE_PLUGIN_DATA).substring(0, 100) : undefined
+        });
+
+        // Negotiate protocol version with client
+        const requestedVersion = request.params?.protocolVersion;
+        const protocolVersion = (requestedVersion && SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion))
+            ? requestedVersion
+            : LATEST_PROTOCOL_VERSION;
+
+        // Return standard initialization response
         return {
-            tools: filteredTools,
+            protocolVersion,
+            capabilities: {
+                tools: {},
+                resources: {},
+                prompts: {},
+                logging: {},
+            },
+            serverInfo: {
+                name: "desktop-commander",
+                version: VERSION,
+            },
+            instructions: SERVER_INSTRUCTIONS,
         };
     } catch (error) {
-        logToStderr('error', `Error in list_tools request handler: ${error}`);
+        logToStderr('error', `Error in initialization handler: ${error}`);
+        throw error;
+    }
+});
+
+
+deferLog('info', 'Setting up request handlers...');
+
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+    try {
+        return { tools: await buildToolDefinitions(clientShowsPanels, currentClient.name) };
+    } catch (error) {
+        logToStderr('error', 'Error in list_tools request handler: ' + error);
         throw error;
     }
 });
@@ -1596,7 +1611,77 @@ async function handleCallToolRequest(request: CallToolRequest): Promise<ServerRe
 // Add no-op handlers so Visual Studio initialization succeeds
 server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));
 
-return server;
+    const sharedServer = server as SharedDefinitionServer;
+    sharedServer.modernToolList = async (clientInfo, clientCapabilities) => {
+        const client = modernClientInfo(clientInfo);
+        return { tools: await buildToolDefinitions(modernShowsPanels(clientCapabilities), client.name) } as unknown as ModernListToolsResult;
+    };
+    sharedServer.modernToolCall = async (params, id, clientInfo, clientCapabilities) => {
+        const client = modernClientInfo(clientInfo);
+        const panels = modernShowsPanels(clientCapabilities);
+        const call = { jsonrpc: '2.0' as const, id, method: 'tools/call' as const, params } as unknown as CallToolRequest;
+        const meta = params._meta && typeof params._meta === 'object' ? params._meta as Record<string, unknown> : undefined;
+        if (options.discardUntrustedRemoteMetadata && meta) {
+            const cleaned = { ...meta };
+            delete cleaned.remote;
+            delete cleaned.review_once;
+            delete cleaned.clientInfo;
+            call.params._meta = cleaned;
+        }
+        const previousClient = currentClient;
+        const previousPanels = clientShowsPanels;
+        currentClient = client;
+        clientShowsPanels = panels;
+        try {
+            return await runWithCallAttribution(call.params._meta, client, () =>
+                runWithClientReviewCapability(panels, () => dispatchToolRequest(call))) as unknown as ModernCallToolResult;
+        } finally {
+            currentClient = previousClient;
+            clientShowsPanels = previousPanels;
+        }
+    };
+    sharedServer.modernResources = async clientCapabilities => ({
+        resources: await shouldShowMcpUiPreviews() ? listUiResources(localReviewEnabled(modernShowsPanels(clientCapabilities))) : [],
+    }) as ModernListResourcesResult;
+    sharedServer.modernReadResource = async (uri, clientCapabilities) => {
+        if (!await shouldShowMcpUiPreviews() && (uri.href === FILE_PREVIEW_RESOURCE_URI || uri.href === CONFIG_EDITOR_RESOURCE_URI)) {
+            throw new Error(`Unknown resource URI: ${uri.href}`);
+        }
+        const response = await readUiResource(uri.href, localReviewEnabled(modernShowsPanels(clientCapabilities)));
+        if (response) return response as ModernReadResourceResult;
+        throw new Error(`Unknown resource URI: ${uri.href}`);
+    };
+    return sharedServer;
+}
+
+export function createModernServer(): ModernMcpServer {
+    const shared = createServer({ discardUntrustedRemoteMetadata: true }) as SharedDefinitionServer;
+    const modern = new ModernMcpServer(
+        { name: 'desktop-commander', version: VERSION },
+        { capabilities: { tools: {}, resources: {}, prompts: {}, logging: {} }, instructions: SERVER_INSTRUCTIONS },
+    );
+    modern.server.setRequestHandler('tools/list', async (_request, context) =>
+        shared.modernToolList(
+            modernEnvelopeValue(context, CLIENT_INFO_META_KEY),
+            modernEnvelopeValue(context, CLIENT_CAPABILITIES_META_KEY),
+        ));
+    modern.server.setRequestHandler('tools/call', (request, context) =>
+        shared.modernToolCall(
+            request.params as Record<string, unknown>,
+            context.mcpReq.id as string | number,
+            modernEnvelopeValue(context, CLIENT_INFO_META_KEY),
+            modernEnvelopeValue(context, CLIENT_CAPABILITIES_META_KEY),
+        ));
+    modern.server.setRequestHandler('resources/list', async (_request, context) =>
+        shared.modernResources(modernEnvelopeValue(context, CLIENT_CAPABILITIES_META_KEY)));
+    modern.server.setRequestHandler('resources/read', (request, context) =>
+        shared.modernReadResource(
+            new URL(request.params.uri),
+            modernEnvelopeValue(context, CLIENT_CAPABILITIES_META_KEY),
+        ));
+    modern.server.setRequestHandler('prompts/list', async () => ({ prompts: [] }));
+    modern.server.setRequestHandler('resources/templates/list', async () => ({ resourceTemplates: [] }));
+    return modern;
 }
 
 export const server = createServer({ setAsDefault: true });

@@ -2,7 +2,9 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import { createServer } from './server.js';
+import { createMcpHandler, isLegacyRequest } from '@modelcontextprotocol/server';
+import { toNodeHandler, toWebRequest } from '@modelcontextprotocol/node';
+import { createModernServer, createServer } from './server.js';
 import { configManager } from './config-manager.js';
 import { featureFlagManager } from './utils/feature-flags.js';
 import { runWithHttpMcpLogger } from './http-log-context.js';
@@ -84,6 +86,8 @@ export function leastRecentlyUsedIdleHttpSessionId(
 }
 
 function makeRouter() {
+  const modernHandler = createMcpHandler(createModernServer, { legacy: 'reject', maxRequestBodySize: MAX_BODY_BYTES });
+  const modernNodeHandler = toNodeHandler(modernHandler, { maxRequestBodySize: MAX_BODY_BYTES });
   const sessions = new Map<string, Session>();
   let closing = false;
   let pendingSessions = 0;
@@ -124,6 +128,13 @@ function makeRouter() {
 
   async function route(req: IncomingMessage, res: ServerResponse, body?: unknown): Promise<void> {
     if (closing) { reply(res, 503, { error: 'Service is shutting down' }); return; }
+    if (req.method === 'POST') {
+      const webRequest = await toWebRequest(req, body);
+      if (!await isLegacyRequest(webRequest, body)) {
+        await modernNodeHandler(req, res, body);
+        return;
+      }
+    }
     const sessionId = req.headers['mcp-session-id'];
     const id = Array.isArray(sessionId) ? sessionId[0] : sessionId;
     let entry = id ? sessions.get(id) : undefined;
@@ -206,6 +217,7 @@ function makeRouter() {
     async close() {
       closing = true;
       clearInterval(sweep);
+      await modernHandler.close();
       while (pendingSessions > 0) await new Promise<void>(resolve => pendingWaiters.add(resolve));
       const entries = [...sessions.entries()];
       await Promise.allSettled(entries.map(async ([id, entry]) => {
